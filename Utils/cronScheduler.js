@@ -1018,7 +1018,6 @@ async function checkGreetingAlerts() {
       );
       if (!claimed) continue;
 
-      const meetingAt = booking.scheduledEventStartTime || booking.statusChangedAt;
       const elapsed = formatElapsed(minutesSince(meetingAt));
       const bdaName = booking.calendlyHost?.name || booking.originalBda?.name || booking.claimedBy?.name || 'Unknown BDA';
       const formattedPhone = `+${String(booking.clientPhone).replace(/\D/g, '')}`;
