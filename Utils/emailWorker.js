@@ -5,6 +5,7 @@ import { ScheduledEmailCampaignModel } from '../Schema_Models/ScheduledEmailCamp
 import { EmailCampaignModel } from '../Schema_Models/EmailCampaign.js';
 import { CampaignBookingModel } from '../Schema_Models/CampaignBooking.js';
 import { getRedisUrl, createRedisOptions, createRedisClient } from './queue.js';
+import { prepareLeadEmail } from './EmailFooter.js';
 
 dotenv.config();
 
@@ -54,6 +55,7 @@ async function sendEmail(email, templateId, domainName, templateName, customSend
             }
         };
 
+        if (!(await prepareLeadEmail(msg))) return { success: false, error: 'Recipient unsubscribed' };
         await sgMail.send(msg);
         return { success: true };
     } catch (error) {
@@ -145,6 +147,10 @@ if (!workerConnection) {
                             msg.html = html;
                         }
 
+                        if (!(await prepareLeadEmail(msg, { designed: !templateId }))) {
+                            console.log(`[EmailWorker] Skipped follow-up to ${to}: recipient unsubscribed`);
+                            return { success: true, skipped: true, email: to };
+                        }
                         await sgMail.send(msg);
                         console.log(`[EmailWorker] Follow-up email sent successfully to ${to}`);
                         return { success: true, email: to };

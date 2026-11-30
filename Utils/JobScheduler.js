@@ -6,6 +6,7 @@ import sgMail from '@sendgrid/mail';
 import watiService from './WatiService.js';
 import { CampaignBookingModel } from '../Schema_Models/CampaignBooking.js';
 import { Logger } from './Logger.js';
+import { prepareLeadEmail } from './EmailFooter.js';
 import dotenv from 'dotenv';
 
 dotenv.config();
@@ -421,6 +422,15 @@ async function processEmailJob(job) {
       dynamicTemplateData
     };
     
+    if (!(await prepareLeadEmail(msg))) {
+      await ScheduledJobModel.updateOne(
+        { _id: job._id },
+        { status: 'completed', completedAt: new Date(), response: { skipped: true, reason: 'Recipient unsubscribed' } }
+      );
+      console.log(`⏭️ [JobScheduler] Skipped email to ${to} - recipient unsubscribed`);
+      return { success: true, skipped: true };
+    }
+
     const result = await sgMail.send(msg);
     
     await ScheduledJobModel.updateOne(
