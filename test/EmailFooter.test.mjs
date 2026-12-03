@@ -6,7 +6,7 @@ process.env.UNSUBSCRIBE_SECRET = 'test-secret-test-secret-test-secret';
 process.env.PUBLIC_API_URL = 'https://api.example.test';
 const { emailFooter, applyEmailFooter, bdaNameFor, isCompletedMeeting } = await import('../Utils/EmailFooter.js');
 
-const done = { clientEmail: 'lead@x.test', bookingStatus: 'completed', calendlyHost: { name: 'Kalpataru Samal' } };
+const done = { clientEmail: 'lead@x.test', bookingStatus: 'completed', calendlyHost: { name: 'Kalpataru Samal', email: 'kalpataru@flashfirehq.com' } };
 const upcoming = { clientEmail: 'lead@x.test', bookingStatus: 'scheduled', calendlyHost: { name: 'Kalpataru Samal' } };
 
 describe('email footer', () => {
@@ -23,14 +23,15 @@ describe('email footer', () => {
   });
   it('signs completed-meeting emails with the BDA name and always adds the unsubscribe link', () => {
     const f = emailFooter(done);
-    assert.match(f.html, /Best regards,<br><strong>Kalpataru Samal<\/strong>/);
+    assert.match(f.html, />Kalpataru Samal</);
+    assert.match(f.html, /Business Development Associate/);
     assert.match(f.html, /https:\/\/api\.example\.test\/unsubscribe\?/);
-    assert.match(f.text, /Best regards,\nKalpataru Samal/);
+    assert.match(f.text, /Kalpataru Samal\nBusiness Development Associate \| flashfirejobs\.com/);
     assert.ok(f.headers['List-Unsubscribe']);
   });
   it('adds only the unsubscribe link when the meeting is not done yet', () => {
     const f = emailFooter(upcoming);
-    assert.doesNotMatch(f.html, /Best regards/);
+    assert.doesNotMatch(f.html, /Business Development Associate/);
     assert.match(f.html, /Unsubscribe/);
   });
   it('escapes a hostile BDA name', () => {
@@ -49,5 +50,38 @@ describe('email footer', () => {
     assert.equal(t.enable, true);
     assert.match(t.html, /Kalpataru Samal/);
     assert.match(t.text, /Unsubscribe: https:/);
+  });
+});
+
+describe('signature', () => {
+  it('title-cases the name and shows the BDA work email', async () => {
+    const { signatureFor } = await import('../Utils/EmailFooter.js');
+    const s = signatureFor({ calendlyHost: { name: 'basaveni siddhartha', email: 'Siddhartha@flashfirehq.com' } });
+    assert.match(s.html, />Basaveni Siddhartha</);
+    assert.match(s.html, /mailto:siddhartha@flashfirehq\.com/);
+    assert.match(s.text, /flashfirejobs\.com\nsiddhartha@flashfirehq\.com/);
+    assert.deepEqual(signatureFor({}), { html: '', text: '' });
+  });
+
+  it('prepareLeadEmail skips an unsubscribed recipient and leaves the message untouched', async () => {
+    const { prepareLeadEmail } = await import('../Utils/EmailFooter.js');
+    const msg = { to: 'gone@example.com', html: '<p>hi</p>' };
+    assert.equal(await prepareLeadEmail(msg, { designed: true, isUnsub: async () => true }), false);
+    assert.equal(msg.html, '<p>hi</p>');
+  });
+  it('prepareLeadEmail adds the unsubscribe link to html mail, inside the body tag', async () => {
+    const { prepareLeadEmail } = await import('../Utils/EmailFooter.js');
+    const msg = { to: 'lead@example.com', html: '<html><body><p>hi</p></body></html>' };
+    assert.equal(await prepareLeadEmail(msg, { designed: true, isUnsub: async () => false }), true);
+    assert.match(msg.html, /Unsubscribe/);
+    assert.ok(msg.html.indexOf('Unsubscribe') < msg.html.toLowerCase().lastIndexOf('</body>'));
+    assert.ok(msg.headers['List-Unsubscribe']);
+  });
+  it('prepareLeadEmail puts the footer on the subscription slot for a dynamic template', async () => {
+    const { prepareLeadEmail } = await import('../Utils/EmailFooter.js');
+    const msg = { to: 'lead@example.com', templateId: 'd-abc', dynamicTemplateData: {} };
+    assert.equal(await prepareLeadEmail(msg, { isUnsub: async () => false }), true);
+    assert.equal(msg.trackingSettings.subscriptionTracking.enable, true);
+    assert.match(msg.trackingSettings.subscriptionTracking.html, /Unsubscribe/);
   });
 });

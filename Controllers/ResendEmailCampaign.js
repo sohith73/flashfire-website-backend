@@ -2,6 +2,7 @@ import sgMail from "@sendgrid/mail";
 import dotenv from "dotenv";
 import { UserModel } from "../Schema_Models/User.js";
 import { EmailCampaignModel } from "../Schema_Models/EmailCampaign.js";
+import { prepareLeadEmail } from '../Utils/EmailFooter.js';
 
 dotenv.config();
 
@@ -53,6 +54,10 @@ export default async function ResendEmailCampaign(req, res) {
                     }
                 };
 
+                if (!(await prepareLeadEmail(msg))) {
+                    results.failed.push({ email: trimmedEmail, error: 'Recipient unsubscribed', failedAt: new Date() });
+                    continue;
+                }
                 await sgMail.send(msg);
                 results.successful.push({
                     email: trimmedEmail,

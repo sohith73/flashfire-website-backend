@@ -1,4 +1,5 @@
 import sgMail from '@sendgrid/mail';
+import { prepareLeadEmail } from '../Utils/EmailFooter.js';
 import dotenv from 'dotenv';
 import { DesignedEmailTemplateModel } from '../Schema_Models/DesignedEmailTemplate.js';
 import { EmailCampaignModel } from '../Schema_Models/EmailCampaign.js';
@@ -285,7 +286,12 @@ export const sendDesignedTemplate = async (req, res) => {
       const subject = personalize(tpl.subject, tokens);
       const fullHtml = wrapEmailShell({ subject, preheader: personalize(tpl.preheader || '', tokens), bodyHtml });
       try {
-        await sgMail.send({ to: email, from, subject, html: fullHtml, ...unsubscribeAsm() });
+        const msg = { to: email, from, subject, html: fullHtml, ...unsubscribeAsm() };
+        if (!(await prepareLeadEmail(msg, { designed: true }))) {
+          results.failed.push({ email, error: 'Recipient unsubscribed', failedAt: new Date() });
+          continue;
+        }
+        await sgMail.send(msg);
         results.successful.push({ email, sentAt: new Date() });
       } catch (err) {
         results.failed.push({ email, error: err.message, failedAt: new Date() });

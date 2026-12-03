@@ -1,6 +1,7 @@
 import sgMail from "@sendgrid/mail";
 import dotenv from "dotenv";
 import crypto from "crypto";
+import { prepareLeadEmail } from "./EmailFooter.js";
 dotenv.config();
 
 sgMail.setApiKey(process.env.SENDGRID_API_KEY);
@@ -59,6 +60,8 @@ export async function sendWelcomeEmail(to, toName) {
     `,
   };
 
+  // A lead who unsubscribed gets nothing. The footer adds our unsubscribe link.
+  if (!(await prepareLeadEmail(msg, { designed: true }))) return;
   await sgMail.send(msg);
 }
 
