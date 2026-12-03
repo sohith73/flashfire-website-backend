@@ -363,8 +363,28 @@ async function ownScopeEmail(req) {
   return roster.some((b) => b.email === email) ? email : null;
 }
 
+/** Days of leads that count towards a BDA's current workload when balancing. */
+const BALANCE_WINDOW_DAYS = 14;
+
+/** The assignee holding the fewest leads. A tie goes to the earlier one in the list. Pure. */
+export function pickLeastLoaded(assignees, load) {
+  return assignees.reduce((best, a) => ((load.get(a.email) || 0) < (load.get(best.email) || 0) ? a : best), assignees[0]);
+}
+
+/** Map of assignee email to how many call leads they hold in the balancing window. */
+async function openLoadByAssignee(emails) {
+  const from = new Date(Date.now() - BALANCE_WINDOW_DAYS * 24 * 60 * 60 * 1000);
+  const rows = await CampaignBookingModel.aggregate([
+    { $match: { ...baseMatch(), bookingCreatedAt: { $gte: from, $lte: cutoffDate() }, 'callLeadAssignee.email': { $in: emails } } },
+    { $group: { _id: '$callLeadAssignee.email', n: { $sum: 1 } } },
+  ]);
+  const load = new Map(emails.map((e) => [e, 0]));
+  rows.forEach((r) => load.set(r._id, r.n));
+  return load;
+}
+
 /**
- * Assign every unassigned call lead to the fixed assignee.
+ * Assign every unassigned call lead, one at a time, to whichever call BDA holds the fewest leads.
  *
  * Existing assignments are never touched: only leads with an empty
  * callLeadAssignee are considered, and every update re-asserts "still
@@ -401,9 +421,14 @@ export async function assignUnassignedCallLeads({ limit = 5000 } = {}) {
 
   if (pending.length === 0) return { ok: true, assigned: 0 };
 
+  // Balance on the leads each BDA already holds in the working window, not on the position in this batch. The
+  // assigner runs every 10 minutes and usually sees one or two new leads, so a position-based split always gave
+  // them to the first BDA.
+  const load = await openLoadByAssignee(assignees.map((a) => a.email));
   const now = new Date();
-  const ops = pending.map((lead, i) => {
-    const pick = assignees[i % assignees.length];
+  const ops = pending.map((lead) => {
+    const pick = pickLeastLoaded(assignees, load);
+    load.set(pick.email, (load.get(pick.email) || 0) + 1);
     return {
       updateOne: {
         filter: { bookingId: lead.bookingId, 'callLeadAssignee.email': { $in: [null, ''] } },
