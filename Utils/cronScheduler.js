@@ -26,7 +26,8 @@ import { scheduleDiscordMeetReminder } from './DiscordMeetReminderScheduler.js';
 import { DiscordConnect } from './DiscordConnect.js';
 import { startWhatsAppFailureAlertCron } from './WhatsAppFailureAlert.js';
 import { runAutoOnboardSweep } from './AutoOnboard.js';
-import { didCompanySendAfter, getBridgeStatus } from './WhatsAppBridge.js';
+import { didCompanySendAfter } from './WhatsAppBridge.js';
+import { checkGreetingAlerts, formatIST, formatElapsed } from './GreetingAlerts.js';
 import { normalizePhoneForReminders, buildCallId } from './MeetingReminderUtils.js';
 
 sgMail.setApiKey(process.env.SENDGRID_API_KEY_1);
@@ -937,107 +938,8 @@ async function runDailyReminderBackfill() {
 
 const LEAD_ACTION_WEBHOOK = process.env.DISCORD_LEAD_ACTION_WEBHOOK_URL;
 
-function formatIST(date) {
-  return DateTime.fromJSDate(new Date(date)).setZone(IST_TIMEZONE).toFormat('dd MMM, h:mm a');
-}
-
-function formatElapsed(minutes) {
-  if (minutes < 60) return `${minutes}m`;
-  const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
-  return m > 0 ? `${h}h ${m}m` : `${h}h`;
-}
-
 function minutesSince(date) {
   return Math.floor((Date.now() - new Date(date).getTime()) / 60000);
-}
-
-/**
- * Alert 1 — Greeting not sent within 1 hour of meeting completion.
- * Checks meetings completed 60–1440 min ago without a greeting alert already fired.
- */
-async function checkGreetingAlerts() {
-  if (!LEAD_ACTION_WEBHOOK) return;
-
-  // Check bridge auth state first — alert if logged out
-  const bridgeStatus = await getBridgeStatus();
-  if (!bridgeStatus.ok || bridgeStatus.auth_state === 'logged_out') {
-    await DiscordConnect(
-      LEAD_ACTION_WEBHOOK,
-      `⚠️ **WhatsApp Bridge Logged Out**\nThe company WhatsApp session has expired and needs re-pairing.\n**Action:** Go to Render dashboard → whatsapp-bridge service → open Logs → scan the QR code shown on your phone.\nhttps://dashboard.render.com`,
-      false
-    ).catch(() => {});
-    return;
-  }
-
-  const now = new Date();
-  const oneHourAgo = new Date(now - 60 * 60 * 1000);
-  const oneDayAgo = new Date(now - 24 * 60 * 60 * 1000);
-
-  let bookings;
-  try {
-    bookings = await CampaignBookingModel.find({
-      bookingStatus: 'completed',
-      // The greeting is due one hour after the meeting started, whenever the BDA marked it completed.
-      scheduledEventStartTime: { $gte: oneDayAgo, $lte: oneHourAgo },
-      bdaGreetingAlertSentAt: null,
-      clientPhone: { $nin: [null, ''] },
-      'calendlyHost.email': { $in: ['kalpataru@flashfirehq.com', 'siddhartha@flashfirehq.com'] },
-    }).select('clientName clientPhone claimedBy statusChangedAt scheduledEventStartTime calendlyHost originalBda').lean();
-  } catch (err) {
-    console.error('[GreetingAlert] DB query failed:', err.message);
-    return;
-  }
-
-  for (const booking of bookings) {
-    try {
-      const bdaEmail = (booking.calendlyHost?.email || booking.originalBda?.email || '').toLowerCase();
-      const executiveKey = bdaEmail.includes('kalpataru') ? 'kalpataru' : 'siddhartha';
-      const meetingAt = booking.scheduledEventStartTime || booking.statusChangedAt;
-      const { sent, error } = await didCompanySendAfter(booking.clientPhone, meetingAt, executiveKey);
-
-      if (error) {
-        console.warn(`[GreetingAlert] Bridge error for booking ${booking._id}: ${error}`);
-        continue;
-      }
-
-      if (sent) {
-        // Greeting was sent — mark with epoch so we never re-check this booking
-        await CampaignBookingModel.updateOne(
-          { _id: booking._id, bdaGreetingAlertSentAt: null },
-          { $set: { bdaGreetingAlertSentAt: new Date(0) } }
-        );
-        continue;
-      }
-
-      // Not sent — atomically claim to avoid duplicate alerts across restarts
-      const claimed = await CampaignBookingModel.findOneAndUpdate(
-        { _id: booking._id, bdaGreetingAlertSentAt: null },
-        { $set: { bdaGreetingAlertSentAt: now } },
-        { new: false }
-      );
-      if (!claimed) continue;
-
-      const elapsed = formatElapsed(minutesSince(meetingAt));
-      const bdaName = booking.calendlyHost?.name || booking.originalBda?.name || booking.claimedBy?.name || 'Unknown BDA';
-      const formattedPhone = `+${String(booking.clientPhone).replace(/\D/g, '')}`;
-
-      const msg = [
-        `🚨 **Greeting Not Sent — 1 Hour Passed**`,
-        ``,
-        `**BDA:** ${bdaName}`,
-        `**Client:** ${booking.clientName || 'Unknown'}`,
-        `**Phone:** ${formattedPhone}`,
-        `**Meeting started at:** ${formatIST(meetingAt)}`,
-        `**Time since meeting:** ${elapsed}`,
-      ].join('\n');
-
-      await DiscordConnect(LEAD_ACTION_WEBHOOK, msg, false).catch(() => {});
-      console.log(`[GreetingAlert] Alert sent for booking ${booking._id} (${bdaName})`);
-    } catch (err) {
-      console.error(`[GreetingAlert] Error processing booking ${booking._id}:`, err.message);
-    }
-  }
 }
 
 /**
@@ -1166,8 +1068,8 @@ export function startCronScheduler() {
   // 9am + 9pm IST: post WhatsApp (WATI) send failures from the last 12h to Discord
   startWhatsAppFailureAlertCron();
 
-  // Every 15 min: greeting alert — BDA must send WhatsApp within 1hr of meeting completion
-  cron.schedule('*/15 * * * *', async () => {
+  // Every 5 min: greeting alert, BDA must send WhatsApp within 1hr of the meeting. Repeats every 2h until sent.
+  cron.schedule('*/5 * * * *', async () => {
     try {
       await checkGreetingAlerts();
     } catch (err) {
