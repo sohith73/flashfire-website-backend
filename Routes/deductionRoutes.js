@@ -301,6 +301,36 @@ export function registerDeductionRoutes(app) {
     }
   });
 
+  // Many rows, one reason. Each row is judged on its own (one already resolved does not block the rest) and the
+  // answer is 200 with a result per row. Rows are processed in the order given so the month is repriced step by step.
+  app.post('/api/crm/deductions/waive-batch', requireCrmUserOrAdmin, requireAdminLive, async (req, res) => {
+    try {
+      const checked = validateReason(req.body?.reason);
+      if (!checked.reason) return fail(res, checked.status, checked.code, checked.message);
+      const raw = Array.isArray(req.body?.deductionIds) ? req.body.deductionIds : null;
+      if (!raw || raw.length === 0) return fail(res, 422, 'no_items', 'Choose at least one deduction');
+      const ids = [...new Set(raw.map((x) => String(x ?? '').trim()).filter(Boolean))];
+      if (ids.length === 0) return fail(res, 422, 'no_items', 'Choose at least one deduction');
+      if (ids.length > 100) return fail(res, 422, 'too_many_items', 'Choose at most 100 deductions at a time');
+      const actor = actorOf(req);
+      const results = [];
+      for (const deductionId of ids) {
+        try {
+          const r = await waiveDeduction(deductionId, actor, checked.reason);
+          results.push(r.ok ? { deductionId, ok: true } : { deductionId, ok: false, error: { code: r.code, message: r.message } });
+        } catch (err) {
+          console.error('[deductionRoutes] waive-batch item failed:', deductionId, err?.message);
+          results.push({ deductionId, ok: false, error: { code: 'internal_error', message: 'Could not waive this deduction' } });
+        }
+      }
+      const succeeded = results.filter((r) => r.ok).length;
+      return res.status(200).json({ success: true, results, succeeded, failed: results.length - succeeded });
+    } catch (err) {
+      console.error('[deductionRoutes] waive-batch failed:', err?.message);
+      return fail(res, 500, 'internal_error', 'Could not waive the deductions');
+    }
+  });
+
   app.post('/api/crm/deductions/:deductionId/activate', requireCrmUserOrAdmin, requireAdminLive, async (req, res) => {
     try {
       const checked = validateReason(req.body?.reason);

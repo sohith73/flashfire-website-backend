@@ -277,6 +277,24 @@ describe('POST waive and activate', () => {
     assert.equal(await BdaDeductionModel.countDocuments({ bdaEmail: SID }), 3);
   });
 
+  it('waive-batch: a BDA is refused, an admin waives many with one reason and a settled row does not block the rest', async () => {
+    const rows = [row(), row(), row()].map((r, i) => ({ ...r, tierIndex: i + 1 }));
+    const settled = row({ status: 'waived' });
+    await BdaDeductionModel.create([...rows, settled]);
+    const ids = [...rows.map((r) => r.deductionId), settled.deductionId, 'nope'];
+    const path = '/api/crm/deductions/waive-batch';
+    assert.equal((await call('POST', path, { token: userToken(SID), body: { deductionIds: ids, reason: 'Not mine to waive' } })).status, 403);
+    assert.equal((await call('POST', path, { token: userToken(ADMIN), body: { deductionIds: [], reason: 'Waived in bulk' } })).status, 422);
+    assert.equal((await call('POST', path, { token: userToken(ADMIN), body: { deductionIds: ids, reason: 'ab' } })).body.error.code, 'reason_required');
+    const res = await call('POST', path, { token: userToken(ADMIN), body: { deductionIds: ids, reason: 'Waived in bulk for December' } });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.succeeded, 3);
+    assert.equal(res.body.failed, 2);
+    assert.deepEqual(res.body.results.filter((r) => !r.ok).map((r) => r.error.code).sort(), ['already_resolved', 'deduction_not_found'].sort());
+    assert.equal(await BdaDeductionModel.countDocuments({ bdaEmail: SID, status: 'active' }), 0);
+    assert.equal((await BdaDeductionModel.findOne({ deductionId: rows[0].deductionId }).lean()).waiverReason, 'Waived in bulk for December');
+  });
+
   it('answers 422 reason_required when the reason is missing or too short, 422 reason_too_long past 500 characters', async () => {
     const target = row();
     await BdaDeductionModel.create(target);
