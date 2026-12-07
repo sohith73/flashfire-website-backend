@@ -229,6 +229,24 @@ describe('admin marks a call absent', () => {
     assert.equal((await call('POST', BASE, { body: { kind: 'allocation', refId: a.allocationId, reason: 'Never called the client' } })).status, 409);
   });
 
+  it('waive: true records the absence but waives the fee at once', async () => {
+    const a = await makeAllocation();
+    const r = await call('POST', BASE, { body: { kind: 'allocation', refId: a.allocationId, reason: 'Client asked to skip', waive: true } });
+    assert.equal(r.status, 201);
+    assert.equal(r.body.waived, true);
+    const fine = await BdaDeductionModel.findOne({ deductionId: r.body.deductionId }).lean();
+    assert.equal(fine.status, 'waived');
+    assert.equal(fine.waiverReason, 'Fee waived when marked absent');
+    assert.equal(await BdaDeductionModel.countDocuments({ bdaEmail: BDA, status: 'active' }), 0);
+  });
+
+  it('without waive the fine stays active', async () => {
+    const a = await makeAllocation();
+    const r = await call('POST', BASE, { body: { kind: 'allocation', refId: a.allocationId, reason: 'Never called the client' } });
+    assert.equal(r.body.waived, false);
+    assert.equal(await BdaDeductionModel.countDocuments({ bdaEmail: BDA, status: 'active' }), 1);
+  });
+
   it('settles a BDA report that is already waiting for the same call', async () => {
     const a = await makeAllocation();
     await call('POST', BASE, { token: bdaToken(), body: { kind: 'allocation', refId: a.allocationId, reason: 'My phone died' } });

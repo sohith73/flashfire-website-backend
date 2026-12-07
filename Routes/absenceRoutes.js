@@ -12,6 +12,7 @@ import { escapeRegex } from '../Utils/SalesAllocations.js';
 import { LOOKBACK_MS, UPCOMING_MS, applyAbsence, checkEligible, cleanAbsenceReason, cleanReason, loadCall, validateReportInput } from '../Utils/AbsenceReports.js';
 import { getAllocationCallChecksSafe } from '../Utils/AllocationCallCheck.js';
 import { actorOf, requireCrmUserOrAdmin } from './deductionRoutes.js';
+import { waiveDeduction } from '../Utils/DeductionEngine.js';
 
 // "Mark absent" API. Admins mark a call absent directly (the fine is written at once). A BDA can only report a miss
 // on their own call; it waits as `pending` until an admin approves it, and only then does a fine exist.
@@ -282,7 +283,14 @@ export function registerAbsenceRoutes(app) {
           raisedBy: 'admin', raisedByEmail: actor.email, raisedByName: actor.name, ...decided,
         })).toObject();
       }
-      return out(201, { success: true, report: report ? toRow(report) : null, deductionId: result.deduction.deductionId });
+      // "Waive the fee" ticked: the fine is still recorded (so the call counts as an absence) but costs nothing.
+      let waived = false;
+      if (input?.waive === true) {
+        const w = await waiveDeduction(result.deduction.deductionId, actor, 'Fee waived when marked absent');
+        waived = Boolean(w?.ok);
+        if (!waived) console.error('[absenceRoutes] waive on mark failed:', result.deduction.deductionId, w?.code);
+      }
+      return out(201, { success: true, report: report ? toRow(report) : null, deductionId: result.deduction.deductionId, waived });
     } catch (err) {
       if (err?.code === 11000) return refuse(409, 'already_reported', 'This call already has a report');
       console.error('[absenceRoutes] create failed:', err?.message);
@@ -328,10 +336,10 @@ export function registerAbsenceRoutes(app) {
     const results = [];
     const notices = [];
     for (const it of order) {
-      const done = await processOne(req, admin, actor, { ...it, reason: checked.reason, force: req.body?.force === true });
+      const done = await processOne(req, admin, actor, { ...it, reason: checked.reason, force: req.body?.force === true, waive: req.body?.waive === true });
       if (done.notice) notices.push(done.notice);
       results.push(done.json.success
-        ? { kind: it.kind, refId: it.refId, ok: true, report: done.json.report }
+        ? { kind: it.kind, refId: it.refId, ok: true, report: done.json.report, waived: done.json.waived === true }
         : { kind: it.kind, refId: it.refId, ok: false, error: done.json.error });
     }
     if (notices.length) {
