@@ -146,11 +146,12 @@ export function registerAbsenceRoutes(app) {
       // Calls that already carry a fine or an open/approved report cannot be marked again.
       const refs = calls.map((c) => c.refId);
       const [fined, reported, profiles] = await Promise.all([
-        refs.length ? BdaDeductionModel.find({ bookingId: { $in: refs }, rule: 'missed_meeting' }).select('bookingId bdaEmail').lean() : [],
+        refs.length ? BdaDeductionModel.find({ bookingId: { $in: refs }, rule: 'missed_meeting' }).select('bookingId bdaEmail status deductionId').lean() : [],
         refs.length ? BdaAbsenceReportModel.find({ kind, refId: { $in: refs }, status: { $in: ['pending', 'approved'] } }).select('refId bdaEmail').lean() : [],
         getAllBdaProfiles(),
       ]);
       const finedKeys = new Set(fined.map((d) => `${d.bookingId}|${d.bdaEmail}`));
+      const fineOf = new Map(fined.map((d) => [`${d.bookingId}|${d.bdaEmail}`, d]));
       const taken = new Set([...fined.map((d) => `${d.bookingId}|${d.bdaEmail}`), ...reported.map((r) => `${r.refId}|${r.bdaEmail}`)]);
       const names = new Map(profiles.map((p) => [p.email, p.displayName]));
       const profileOf = new Map(profiles.map((p) => [p.email, p]));
@@ -170,6 +171,8 @@ export function registerAbsenceRoutes(app) {
           bdaName: c.bdaName || names.get(c.bdaEmail) || c.bdaEmail.split('@')[0],
           upcoming: new Date(c.callStart).getTime() > nowMs,
           blockedReason,
+          // For a fined call: what state the fine is in, so the dialog can offer to waive it when "Waive the fee" is ticked.
+          fineStatus: blockedReason === 'fined' ? (fineOf.get(`${c.refId}|${c.bdaEmail}`)?.status ?? null) : null,
           workDay,
           callStart: iso(c.callStart),
         };
@@ -236,6 +239,17 @@ export function registerAbsenceRoutes(app) {
       const call = await loadCall(kind, refId);
       if (!call) return refuse(404, 'call_not_found', 'No such call');
       if (!call.bdaEmail) return refuse(409, 'no_bda', 'This call has no assigned BDA');
+      // "Waive the fee" on a call that already carries a fine: waive that fine instead of refusing with "already fined".
+      if (admin && input?.waive === true) {
+        const existing = await BdaDeductionModel.findOne({ bookingId: refId, bdaEmail: call.bdaEmail, rule: 'missed_meeting' }).select('deductionId status').lean();
+        if (existing) {
+          if (existing.status === 'waived') return refuse(409, 'already_waived', 'This fine is already waived');
+          if (existing.status === 'voided') return refuse(409, 'already_resolved', 'This fine was voided, so there is nothing to waive');
+          const w = await waiveDeduction(existing.deductionId, actor, `Fee waived: ${reason}`.slice(0, 500));
+          if (!w?.ok) return refuse(w?.status ?? 409, w?.code ?? 'already_resolved', w?.message ?? 'Could not waive this fine');
+          return out(200, { success: true, report: null, deductionId: existing.deductionId, waived: true, existingFine: true });
+        }
+      }
       const eligible = checkEligible(call, Date.now(), { admin });
       if (!eligible.ok) return refuse(eligible.status, eligible.code, eligible.message);
 
@@ -339,7 +353,7 @@ export function registerAbsenceRoutes(app) {
       const done = await processOne(req, admin, actor, { ...it, reason: checked.reason, force: req.body?.force === true, waive: req.body?.waive === true });
       if (done.notice) notices.push(done.notice);
       results.push(done.json.success
-        ? { kind: it.kind, refId: it.refId, ok: true, report: done.json.report, waived: done.json.waived === true }
+        ? { kind: it.kind, refId: it.refId, ok: true, report: done.json.report, waived: done.json.waived === true, existingFine: done.json.existingFine === true }
         : { kind: it.kind, refId: it.refId, ok: false, error: done.json.error });
     }
     if (notices.length) {

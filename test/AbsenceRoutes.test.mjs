@@ -240,6 +240,27 @@ describe('admin marks a call absent', () => {
     assert.equal(await BdaDeductionModel.countDocuments({ bdaEmail: BDA, status: 'active' }), 0);
   });
 
+  it('waive: true on a call that is already fined waives that fine instead of refusing, once', async () => {
+    const a = await makeAllocation();
+    const first = await call('POST', BASE, { body: { kind: 'allocation', refId: a.allocationId, reason: 'Never called the client' } });
+    assert.equal(first.status, 201);
+    const again = await call('POST', BASE, { body: { kind: 'allocation', refId: a.allocationId, reason: 'Client asked to skip', waive: true } });
+    assert.equal(again.status, 200);
+    assert.equal(again.body.waived, true);
+    assert.equal(again.body.existingFine, true);
+    const fine = await BdaDeductionModel.findOne({ deductionId: first.body.deductionId }).lean();
+    assert.equal(fine.status, 'waived');
+    assert.equal(fine.waiverReason, 'Fee waived: Client asked to skip');
+    assert.equal(await BdaDeductionModel.countDocuments({ bdaEmail: BDA }), 1, 'no second fine');
+    const third = await call('POST', BASE, { body: { kind: 'allocation', refId: a.allocationId, reason: 'Client asked to skip', waive: true } });
+    assert.equal(third.status, 409);
+    assert.equal(third.body.error.code, 'already_waived');
+    // Without waive an already fined call is still refused.
+    const b = await makeAllocation();
+    await call('POST', BASE, { body: { kind: 'allocation', refId: b.allocationId, reason: 'Never called the client' } });
+    assert.equal((await call('POST', BASE, { body: { kind: 'allocation', refId: b.allocationId, reason: 'Again' } })).status, 409);
+  });
+
   it('without waive the fine stays active', async () => {
     const a = await makeAllocation();
     const r = await call('POST', BASE, { body: { kind: 'allocation', refId: a.allocationId, reason: 'Never called the client' } });
@@ -311,6 +332,14 @@ describe('lists and candidates', () => {
     const list = await call('GET', `${BASE}/candidates?kind=booking`);
     const by = Object.fromEntries(list.body.candidates.filter((c) => c.refId.startsWith('abs_bk_')).map((c) => [c.refId, c.blockedReason]));
     assert.deepEqual(by, { abs_bk_open: null, abs_bk_cx: 'canceled', abs_bk_fined: 'fined' });
+    assert.equal(list.body.candidates.find((c) => c.refId === 'abs_bk_fined').fineStatus, 'active');
+    assert.equal(list.body.candidates.find((c) => c.refId === 'abs_bk_open').fineStatus, null);
+    // "Waive the fee" on that fined Calendly meeting waives the existing fine, and the list then says so.
+    const waived = await call('POST', BASE, { body: { kind: 'booking', refId: 'abs_bk_fined', reason: 'Client asked to skip', waive: true } });
+    assert.equal(waived.status, 200);
+    assert.equal(waived.body.existingFine, true);
+    const after = await call('GET', `${BASE}/candidates?kind=booking`);
+    assert.equal(after.body.candidates.find((c) => c.refId === 'abs_bk_fined').fineStatus, 'waived');
   });
 
   it('a BDA sees only their own reports; an admin sees all and a pending count', async () => {
