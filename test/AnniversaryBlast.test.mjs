@@ -174,7 +174,7 @@ describe('sending a batch', () => {
     const out = await sendBatch({ limit: 10, settings: { endDate: '2026-12-21' }, deps, send: okSend(log), gapMs: 0 });
     assert.equal(out.sent, 1);
     assert.equal(log[0].templateName, 'anniversary_book_call_u');
-    assert.deepEqual(log[0].parameters, ['Priya', 'https://www.flashfirejobs.com/book-a-demo']);
+    assert.deepEqual(log[0].parameters, ['Priya', 'https://www.flashfirejobs.com/book-a-demo?utm_source=whatsapp&utm_medium=utility&utm_campaign=anniversary']);
     const again = await sendBatch({ limit: 10, settings: { endDate: '2026-12-21' }, deps, send: okSend(log), gapMs: 0 });
     assert.equal(again.attempted, 0, 'a phone that was sent to is never sent to again');
     assert.equal(log.length, 1);
