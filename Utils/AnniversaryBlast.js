@@ -23,7 +23,8 @@ export const BOOKING_LINK = bookingLink('whatsapp', 'utility');
 export const DEFAULT_SETTINGS = Object.freeze({ enabled: true, dailyLimit: 200, sendTime: '20:30', endDate: '2026-12-21' });
 export const MAX_DAILY_LIMIT = 1000;
 export const MAX_ATTEMPTS = 3;
-const LOCK_MS = 30 * 60 * 1000;
+// Longer than the longest run: 1000 sends at a 1.2 s gap is about 25 minutes. A crashed run is retried after the lock lapses.
+const LOCK_MS = 2 * 60 * 60 * 1000;
 const GAP_MS = 1200;
 const MAX_CONSECUTIVE_FAILS = 12;
 const IST_MS = 5.5 * 3600 * 1000;
