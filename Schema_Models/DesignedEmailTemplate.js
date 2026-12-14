@@ -18,6 +18,10 @@ const DesignedEmailTemplateSchema = new mongoose.Schema(
     markdown: { type: String, default: '' }, // authoring source
     html: { type: String, default: '' }, // rendered + sanitized body HTML
 
+    // Plain mail: no branded shell, no buttons, no click tracking. Reads like a note from a person, which is
+    // what keeps a follow-up in the Primary inbox instead of Promotions.
+    plain: { type: Boolean, default: false },
+
     senderEmail: { type: String, default: null, trim: true },
     senderName: { type: String, default: null, trim: true },
 

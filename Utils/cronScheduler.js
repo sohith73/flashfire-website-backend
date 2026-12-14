@@ -1,4 +1,5 @@
 import cron from 'node-cron';
+import { tickAnniversaryBlast } from './AnniversaryBlast.js';
 import { WorkflowLogModel } from '../Schema_Models/WorkflowLog.js';
 import { ScheduledEmailCampaignModel } from '../Schema_Models/ScheduledEmailCampaign.js';
 import { WhatsAppCampaignModel } from '../Schema_Models/WhatsAppCampaign.js';
@@ -1064,6 +1065,12 @@ export function startCronScheduler() {
     scheduled: true,
     timezone: IST_TIMEZONE
   });
+
+  // Every minute: the anniversary WhatsApp send. Does nothing unless an admin's send time has come and today's
+  // batch is not done yet. Settings (on/off, daily limit, time, end date) live in the CRM's Anniversary tab.
+  cron.schedule('* * * * *', async () => {
+    await tickAnniversaryBlast();
+  }, { scheduled: true, timezone: IST_TIMEZONE });
 
   // 9am + 9pm IST: post WhatsApp (WATI) send failures from the last 12h to Discord
   startWhatsAppFailureAlertCron();
