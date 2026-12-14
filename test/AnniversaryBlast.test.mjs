@@ -97,9 +97,9 @@ beforeEach(async () => {
 });
 
 describe('settings', () => {
-  it('defaults to 200 a day at 19:00 IST, ending 21 Dec 2026', async () => {
+  it('defaults to 200 a day at 20:30 IST, ending 21 Dec 2026', async () => {
     const s = await getSettings();
-    assert.deepEqual(s, { enabled: true, dailyLimit: 200, sendTime: '19:00', endDate: '2026-12-21' });
+    assert.deepEqual(s, { enabled: true, dailyLimit: 200, sendTime: '20:30', endDate: '2026-12-21' });
   });
 
   it('writes the end date as words for the message', () => {
@@ -234,9 +234,9 @@ describe('the daily tick', () => {
   it('stops after the end date and when switched off', async () => {
     await CampaignBookingModel.create([lead()]);
     const log = [];
-    assert.equal((await tickAnniversaryBlast({ now: at('2026-12-22', 19, 5), deps, send: okSend(log), gapMs: 0 })).reason, 'not_due');
+    assert.equal((await tickAnniversaryBlast({ now: at('2026-12-22', 20, 35), deps, send: okSend(log), gapMs: 0 })).reason, 'not_due');
     await saveSettings({ enabled: false }, ADMIN);
-    assert.equal((await tickAnniversaryBlast({ now: at('2026-12-18', 19, 5), deps, send: okSend(log), gapMs: 0 })).reason, 'not_due');
+    assert.equal((await tickAnniversaryBlast({ now: at('2026-12-18', 20, 35), deps, send: okSend(log), gapMs: 0 })).reason, 'not_due');
     assert.equal(log.length, 0);
   });
 
@@ -252,7 +252,7 @@ describe('the daily tick', () => {
   it('two instances ticking at once send each phone once', async () => {
     await CampaignBookingModel.create(Array.from({ length: 6 }, () => lead()));
     const log = [];
-    const now = at('2026-12-18', 19, 0);
+    const now = at('2026-12-18', 20, 30);
     const [a, b] = await Promise.all([
       tickAnniversaryBlast({ now, deps, send: okSend(log), gapMs: 0 }),
       tickAnniversaryBlast({ now, deps, send: okSend(log), gapMs: 0 }),
@@ -264,14 +264,14 @@ describe('the daily tick', () => {
   it('reports the numbers the tab shows', async () => {
     await CampaignBookingModel.create([lead({ leadTemperature: { value: 'hot', ratedAt: new Date(Date.UTC(2026, 9, 1)), ratedByEmail: SID } }), lead(), lead({ leadTemperature: { value: 'cold', ratedAt: new Date(Date.UTC(2026, 9, 2)), ratedByEmail: SID } })]);
     await saveSettings({ dailyLimit: 1 }, ADMIN);
-    await tickAnniversaryBlast({ now: at('2026-12-18', 19, 0), deps, send: okSend([]), gapMs: 0 });
-    const st = await getStatus(deps, at('2026-12-18', 19, 30));
+    await tickAnniversaryBlast({ now: at('2026-12-18', 20, 30), deps, send: okSend([]), gapMs: 0 });
+    const st = await getStatus(deps, at('2026-12-18', 21, 0));
     assert.equal(st.audience.total, 3);
     assert.deepEqual(st.pending, { total: 2, hot: 0, warm: 1, cold: 1 });
     assert.equal(st.sent.total, 1);
     assert.equal(st.sent.today, 1);
     assert.equal(st.expiryText, '21 December 2026');
-    assert.deepEqual(st.nextSend, { day: '2026-12-19', time: '19:00' });
+    assert.deepEqual(st.nextSend, { day: '2026-12-19', time: '20:30' });
   });
 });
 
@@ -287,7 +287,7 @@ describe('admin routes', () => {
   it('an admin reads the settings and changes the limit, time and end date', async () => {
     const got = await call('GET', '/api/crm/admin/anniversary', { token: adminToken() });
     assert.equal(got.status, 200);
-    assert.deepEqual(got.body.settings, { enabled: true, dailyLimit: 200, sendTime: '19:00', endDate: '2026-12-21' });
+    assert.deepEqual(got.body.settings, { enabled: true, dailyLimit: 200, sendTime: '20:30', endDate: '2026-12-21' });
     assert.equal(got.body.expiryText, '21 December 2026');
     assert.equal(got.body.template, 'anniversary_book_call_u');
 
