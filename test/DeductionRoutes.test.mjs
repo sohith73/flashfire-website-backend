@@ -165,6 +165,34 @@ describe('GET /api/crm/deductions', () => {
     assert.equal(res.body.rows.find((r) => r.bookingId !== fined.bookingId).attendance, null);
   });
 
+  it('carries why a fine was written: left early, with the time in the call and when they left', async () => {
+    const fined = row({ evidence: { scheduledStart: new Date(Date.UTC(2026, 9, 5, 10)), clientName: 'Left Early', bookingStatus: 'paid', callSummary: null, absentReason: 'left_early', stayMs: 0 } });
+    await BdaDeductionModel.create([fined, row()]);
+    const start = fined.evidence.scheduledStart;
+    await BdaAttendanceModel.create({
+      bookingId: fined.bookingId,
+      bdaEmail: SID,
+      bdaName: 'Sid',
+      meetingScheduledStart: start,
+      status: 'present',
+      firstJoinedAt: new Date(start.getTime() - 2 * 60000),
+      leftAt: new Date(start.getTime() - 2 * 60000 + 5000),
+      durationMs: 5000,
+      lateByMs: -2 * 60000,
+      source: 'meet_api',
+    });
+    const res = await call('GET', `/api/crm/deductions?month=${MONTH}`, { token: userToken(SID) });
+    assert.equal(res.status, 200);
+    const hit = res.body.rows.find((r) => r.bookingId === fined.bookingId);
+    assert.equal(hit.evidence.absentReason, 'left_early');
+    assert.equal(hit.evidence.stayMs, 0);
+    assert.equal(hit.attendance.leftAt, new Date(start.getTime() - 2 * 60000 + 5000).toISOString());
+    assert.equal(hit.attendance.timeSpentMs, 5000);
+    const other = res.body.rows.find((r) => r.bookingId !== fined.bookingId);
+    assert.equal(other.evidence.absentReason, null);
+    assert.equal(other.evidence.stayMs, null);
+  });
+
   it('a BDA sees only their own rows, an admin sees everyone, and the response matches the contract', async () => {
     await BdaDeductionModel.create([row(), row({ rule: 'no_show_not_called', amountInr: 100, tierIndex: null }), row({ bdaEmail: KAL })]);
 
