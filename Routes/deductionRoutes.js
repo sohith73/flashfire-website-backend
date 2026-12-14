@@ -94,6 +94,7 @@ function shapeAttendanceNote(row) {
     joinDevice: row.joinDevice ?? null,
     joinDeviceReason: row.joinDeviceReason ?? null,
     joinedAt: iso(joined),
+    leftAt: iso(row.leftAt),
     lateByMs: Number.isFinite(row.lateByMs) ? row.lateByMs : null,
     timeSpentMs: row.durationMs ?? row.cumulativeDurationMs ?? 0,
     verified: Boolean(row.source === 'meet_api' || row.meetApiFinalizedAt),
@@ -142,6 +143,9 @@ function toRow(d, nameByEmail, attendanceByBooking = new Map()) {
       coveredBy: ev.coveredBy ?? [],
       unattributedStaff: ev.unattributedStaff ?? [],
       extensionInCall: ev.extensionInCall ?? null,
+      // missed_meeting: 'no_signal' (never seen in time) or 'left_early' (in time, out of the call before the minimum stay).
+      absentReason: ev.absentReason ?? null,
+      stayMs: Number.isFinite(ev.stayMs) ? ev.stayMs : null,
     },
     waivedBy: d.waivedBy ?? null,
     waivedByName: d.waivedByName ?? null,
