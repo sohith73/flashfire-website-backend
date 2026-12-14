@@ -15,7 +15,7 @@ import { postAdminChannel } from './attendanceDiscord.js';
 
 export const SETTINGS_KEY = 'anniversary_blast';
 const RUN_KEY = 'anniversary_blast_run';
-export const TEMPLATE_NAME = 'anniversary_plan_update_u';
+export const TEMPLATE_NAME = 'anniversary_book_call_u';
 export const BOOKING_LINK = 'https://www.flashfirejobs.com/book-a-demo';
 export const DEFAULT_SETTINGS = Object.freeze({ enabled: true, dailyLimit: 200, sendTime: '19:00', endDate: '2026-12-21' });
 export const MAX_DAILY_LIMIT = 1000;
@@ -185,7 +185,6 @@ export async function sendBatch({ limit, settings, deps = {}, send, gapMs = GAP_
   const { audience } = await buildAudience(deps);
   const done = await doneSet(deps);
   const batch = audience.filter((c) => !done.has(c.phone)).slice(0, limit);
-  const expires = expiryText(settings.endDate);
   let sent = 0;
   let failed = 0;
   let streak = 0;
@@ -194,7 +193,7 @@ export async function sendBatch({ limit, settings, deps = {}, send, gapMs = GAP_
   for (const c of batch) {
     let res;
     try {
-      res = await sender({ mobileNumber: c.phone, templateName: TEMPLATE_NAME, parameters: [firstName(c.name), BOOKING_LINK, expires], campaignId: 'anniversary_utility' });
+      res = await sender({ mobileNumber: c.phone, templateName: TEMPLATE_NAME, parameters: [firstName(c.name), BOOKING_LINK], campaignId: 'anniversary_utility' });
     } catch (err) {
       res = { success: false, error: err?.message || 'send threw' };
     }

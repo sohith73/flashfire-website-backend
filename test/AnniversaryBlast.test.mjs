@@ -168,13 +168,13 @@ describe('audience', () => {
 });
 
 describe('sending a batch', () => {
-  it('sends name, booking link and the end date as words, and records each phone once', async () => {
+  it('sends the name then the booking link, in the order the template numbers them, and records each phone once', async () => {
     await CampaignBookingModel.create([lead({ clientName: 'priya SHARMA' })]);
     const log = [];
     const out = await sendBatch({ limit: 10, settings: { endDate: '2026-12-21' }, deps, send: okSend(log), gapMs: 0 });
     assert.equal(out.sent, 1);
-    assert.equal(log[0].templateName, 'anniversary_plan_update_u');
-    assert.deepEqual(log[0].parameters, ['Priya', 'https://www.flashfirejobs.com/book-a-demo', '21 December 2026']);
+    assert.equal(log[0].templateName, 'anniversary_book_call_u');
+    assert.deepEqual(log[0].parameters, ['Priya', 'https://www.flashfirejobs.com/book-a-demo']);
     const again = await sendBatch({ limit: 10, settings: { endDate: '2026-12-21' }, deps, send: okSend(log), gapMs: 0 });
     assert.equal(again.attempted, 0, 'a phone that was sent to is never sent to again');
     assert.equal(log.length, 1);
@@ -289,7 +289,7 @@ describe('admin routes', () => {
     assert.equal(got.status, 200);
     assert.deepEqual(got.body.settings, { enabled: true, dailyLimit: 200, sendTime: '19:00', endDate: '2026-12-21' });
     assert.equal(got.body.expiryText, '21 December 2026');
-    assert.equal(got.body.template, 'anniversary_plan_update_u');
+    assert.equal(got.body.template, 'anniversary_book_call_u');
 
     const put = await call('PUT', '/api/crm/admin/anniversary', { token: adminToken(), body: { dailyLimit: 120, sendTime: '20:15', endDate: '2026-12-23' } });
     assert.equal(put.status, 200);

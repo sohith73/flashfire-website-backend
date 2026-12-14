@@ -1,5 +1,6 @@
 import sgMail from '@sendgrid/mail';
 import { prepareLeadEmail } from '../Utils/EmailFooter.js';
+import { unsubscribeParts } from '../Utils/Unsubscribe.js';
 import dotenv from 'dotenv';
 import { DesignedEmailTemplateModel } from '../Schema_Models/DesignedEmailTemplate.js';
 import { EmailCampaignModel } from '../Schema_Models/EmailCampaign.js';
@@ -53,6 +54,52 @@ function sanitizeHtml(html = '') {
     .replace(/\son\w+\s*=\s*"[^"]*"/gi, '')
     .replace(/\son\w+\s*=\s*'[^']*'/gi, '')
     .replace(/javascript:/gi, '');
+}
+
+/** Readable text version of simple email html: links keep their address, paragraphs keep their gaps. */
+export function htmlToPlainText(html = '') {
+  return String(html)
+    .replace(/<a\b[^>]*href\s*=\s*["']([^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, label) => {
+      const l = label.replace(/<[^>]*>/g, '').trim();
+      return !l || l === href ? href : `${l} (${href})`;
+    })
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|h[1-6]|li)>/gi, '\n\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * A plain note: the saved body in a bare div, plus a text part. No shell, no preheader, no signature table.
+ * Gmail files designed, button-heavy mail under Promotions; a short note with a visible link stays in the inbox.
+ */
+export function renderPlainEmail(tpl, tokens = {}) {
+  const schedulingLink = tokens.schedulingLink || DEFAULT_SCHEDULING_LINK;
+  const body = stripBracedUrls(autoLinkMeeting(personalize(tpl.html || '', tokens), schedulingLink));
+  const subject = personalize(tpl.subject || '', tokens);
+  const html = `<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#222222;">${body}</div>`;
+  const from = tpl.senderEmail
+    ? { email: tpl.senderEmail, name: tpl.senderName || DESIGNED_SENDER_NAME }
+    : { email: DESIGNED_SENDER, name: DESIGNED_SENDER_NAME };
+  return { subject, html, text: htmlToPlainText(body), from };
+}
+
+/**
+ * Finish a plain message after prepareLeadEmail has put our unsubscribe link in the html: add the same link to the text
+ * part and switch off SendGrid's link rewriting and open pixel, both of which push mail toward Promotions.
+ * With no signing secret configured, SendGrid's built-in unsubscribe footer is used instead.
+ */
+export function applyPlainOptions(msg, text) {
+  const u = unsubscribeParts(msg.to);
+  msg.text = `${text}${u.text}`;
+  msg.trackingSettings = { ...(msg.trackingSettings || {}), clickTracking: { enable: false, enableText: false }, openTracking: { enable: false } };
+  // Our signed link needs a signing secret. Without one the footer is empty, and a mail must never go out with no way
+  // to opt out, so fall back to SendGrid's own unsubscribe footer (it also manages the suppression list).
+  if (!u.text) msg.trackingSettings.subscriptionTracking = { enable: true };
+  return msg;
 }
 
 /** Wrap body HTML in a responsive, FlashFire-branded, email-client-safe shell. */
@@ -145,6 +192,7 @@ export function buildBookingTokens(booking = {}) {
  * same email as the manual "Send" button in the builder.
  */
 export function renderDesignedEmail(tpl, tokens = {}) {
+  if (tpl.plain) return renderPlainEmail(tpl, tokens);
   const schedulingLink = tokens.schedulingLink || DEFAULT_SCHEDULING_LINK;
   const bodyHtml = buttonizeLinks(
     stripBracedUrls(autoLinkMeeting(personalize(tpl.html || '', tokens), schedulingLink))
@@ -213,6 +261,7 @@ export const saveDesignedTemplate = async (req, res) => {
       attachedWorkflowId: attachedWorkflowId || null,
       createdBy: req.crmUser?.email || null,
     };
+    if (typeof req.body.plain === 'boolean') doc.plain = req.body.plain;
     let saved;
     if (id) {
       saved = await DesignedEmailTemplateModel.findByIdAndUpdate(id, { $set: doc }, { new: true });
@@ -280,17 +329,19 @@ export const sendDesignedTemplate = async (req, res) => {
         planName: b.paymentPlan?.name || '',
         schedulingLink,
       };
+      const plain = tpl.plain ? renderPlainEmail(tpl, tokens) : null;
       const bodyHtml = buttonizeLinks(
         stripBracedUrls(autoLinkMeeting(personalize(tpl.html, tokens), schedulingLink))
       );
       const subject = personalize(tpl.subject, tokens);
-      const fullHtml = wrapEmailShell({ subject, preheader: personalize(tpl.preheader || '', tokens), bodyHtml });
+      const fullHtml = plain ? plain.html : wrapEmailShell({ subject, preheader: personalize(tpl.preheader || '', tokens), bodyHtml });
       try {
         const msg = { to: email, from, subject, html: fullHtml, ...unsubscribeAsm() };
         if (!(await prepareLeadEmail(msg, { designed: true }))) {
           results.failed.push({ email, error: 'Recipient unsubscribed', failedAt: new Date() });
           continue;
         }
+        if (plain) applyPlainOptions(msg, plain.text);
         await sgMail.send(msg);
         results.successful.push({ email, sentAt: new Date() });
       } catch (err) {
