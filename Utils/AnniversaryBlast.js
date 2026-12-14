@@ -20,7 +20,7 @@ const BOOKING_PAGE = 'https://www.flashfirejobs.com/book-a-demo';
 /** The booking page link with UTM tags. The site stores utm_source, utm_medium and utm_campaign and attaches them to the booking. */
 export const bookingLink = (source, medium) => `${BOOKING_PAGE}?utm_source=${source}&utm_medium=${medium}&utm_campaign=anniversary`;
 export const BOOKING_LINK = bookingLink('whatsapp', 'utility');
-export const DEFAULT_SETTINGS = Object.freeze({ enabled: true, dailyLimit: 200, sendTime: '19:00', endDate: '2026-12-21' });
+export const DEFAULT_SETTINGS = Object.freeze({ enabled: true, dailyLimit: 200, sendTime: '20:30', endDate: '2026-12-21' });
 export const MAX_DAILY_LIMIT = 1000;
 export const MAX_ATTEMPTS = 3;
 const LOCK_MS = 30 * 60 * 1000;
