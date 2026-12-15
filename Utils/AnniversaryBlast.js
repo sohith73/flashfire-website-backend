@@ -1,11 +1,12 @@
 import { AppSettingModel } from '../Schema_Models/AppSetting.js';
 import { AnniversarySendModel } from '../Schema_Models/AnniversarySend.js';
 import { CampaignBookingModel } from '../Schema_Models/CampaignBooking.js';
+import { PageVisitModel } from '../Schema_Models/PageVisit.js';
 import wati from './WatiService.js';
 import { postAdminChannel } from './attendanceDiscord.js';
 
 // The anniversary WhatsApp send: an approved UTILITY template to the leads a BDA rated hot, warm or cold in
-// Sep to Nov 2026, a fixed number a day at a set time, until an end date. All three are edited by an admin in the
+// Aug to Nov 2026, a fixed number a day at a set time, until an end date. All three are edited by an admin in the
 // CRM (AppSetting 'anniversary_blast'), so nothing needs a deploy or an env var.
 //
 // How a day works: every minute tickAnniversaryBlast() checks whether today is due (enabled, not past the end
@@ -18,7 +19,9 @@ const RUN_KEY = 'anniversary_blast_run';
 export const TEMPLATE_NAME = 'anniversary_book_call_u';
 const BOOKING_PAGE = 'https://www.flashfirejobs.com/book-a-demo';
 /** The booking page link with UTM tags. The site stores utm_source, utm_medium and utm_campaign and attaches them to the booking. */
-export const bookingLink = (source, medium) => `${BOOKING_PAGE}?utm_source=${source}&utm_medium=${medium}&utm_campaign=anniversary`;
+/** `content` (the lead's bookingId) rides along as utm_content, so a visit can be tied back to the lead who got the message. */
+export const bookingLink = (source, medium, content) =>
+  `${BOOKING_PAGE}?utm_source=${source}&utm_medium=${medium}&utm_campaign=anniversary${content ? `&utm_content=${encodeURIComponent(content)}` : ''}`;
 export const BOOKING_LINK = bookingLink('whatsapp', 'utility');
 export const DEFAULT_SETTINGS = Object.freeze({ enabled: true, dailyLimit: 200, sendTime: '20:30', endDate: '2026-12-21' });
 export const MAX_DAILY_LIMIT = 1000;
@@ -28,8 +31,8 @@ const LOCK_MS = 2 * 60 * 60 * 1000;
 const GAP_MS = 1200;
 const MAX_CONSECUTIVE_FAILS = 12;
 const IST_MS = 5.5 * 3600 * 1000;
-// Leads rated 1 Sep 2026 up to (not including) 1 Dec 2026, IST.
-const RATED_FROM = new Date(Date.UTC(2026, 8, 1) - IST_MS);
+// Leads rated 1 Aug 2026 up to (not including) 1 Dec 2026, IST.
+const RATED_FROM = new Date(Date.UTC(2026, 7, 1) - IST_MS);
 const RATED_TO = new Date(Date.UTC(2026, 11, 1) - IST_MS);
 const RANK = { hot: 0, warm: 1, cold: 2 };
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -118,7 +121,7 @@ export async function buildAudience(deps = {}) {
   const rated = await Bookings.find({
     'leadTemperature.value': { $in: ['hot', 'warm', 'cold'] },
     'leadTemperature.ratedAt': { $gte: RATED_FROM, $lt: RATED_TO },
-  }).select('bookingId clientName clientPhone bookingStatus paymentPlan leadTemperature').lean();
+  }).select('bookingId clientName clientPhone bookingStatus paymentPlan leadTemperature bookingCreatedAt').lean();
   const paidRows = await Bookings.find({ $or: [{ bookingStatus: 'paid' }, { 'paymentPlan.name': { $exists: true, $ne: null } }] }).select('clientPhone').lean();
   const paidPhones = new Set(paidRows.map((b) => digits(b.clientPhone)).filter(Boolean));
 
@@ -129,7 +132,7 @@ export async function buildAudience(deps = {}) {
     const phone = digits(b.clientPhone);
     if (phone.length < 8 || phone.length > 15) { badPhone += 1; continue; }
     if (b.bookingStatus === 'paid' || b.paymentPlan?.name || paidPhones.has(phone)) { paidSkipped += 1; continue; }
-    const cand = { phone, bookingId: b.bookingId, name: b.clientName, temp: b.leadTemperature.value, ratedAt: new Date(b.leadTemperature.ratedAt) };
+    const cand = { phone, bookingId: b.bookingId, name: b.clientName, temp: b.leadTemperature.value, ratedAt: new Date(b.leadTemperature.ratedAt), createdAt: b.bookingCreatedAt ? new Date(b.bookingCreatedAt) : null };
     const prev = byPhone.get(phone);
     if (!prev || RANK[cand.temp] < RANK[prev.temp]) byPhone.set(phone, cand);
   }
@@ -175,6 +178,105 @@ export async function getStatus(deps = {}, now = new Date()) {
     lastRunDay: run?.value?.doneDay ?? null,
     nextSend: willSend ? { day: nextDay, time: settings.sendTime } : null,
     recentFailures: recentFailures.map((f) => ({ phone: f.phone, error: f.error, at: f.failedAt, attempts: f.attempts })),
+    insights: await getInsights(deps, built, done).catch((err) => {
+      console.warn('[AnniversaryBlast] insights failed:', err?.message);
+      return null;
+    }),
+  };
+}
+
+const MONTH_KEYS = ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11', '2026-12'];
+const monthKey = (d) => (d ? new Date(new Date(d).getTime() + IST_MS).toISOString().slice(0, 7) : null);
+
+/**
+ * What the send has produced so far, all read from rows we already store (the send log, the site's page visits and
+ * the bookings), so there is nothing extra to keep in step:
+ *  - clicks: visits to the booking page tagged utm_campaign=anniversary, since the first send (earlier ones are tests)
+ *  - booked: a NEW booking from a phone we messaged, made after we messaged it
+ *  - paid: a phone we messaged that now has a paid booking (paid people are never in the audience, so it is new)
+ *  - months: per booking month, how many calls were completed, how many were rated, and how many were sent and how many are still waiting
+ */
+export async function getInsights(deps = {}, built = null, done = null) {
+  const Sends = deps.Sends ?? AnniversarySendModel;
+  const Bookings = deps.Bookings ?? CampaignBookingModel;
+  const Visits = deps.Visits ?? PageVisitModel;
+  const aud = built ?? (await buildAudience(deps));
+  const doneSetNow = done ?? (await doneSet(deps));
+
+  const sentRows = await Sends.find({ status: 'sent' }).select('phone bookingId temp sentAt').lean();
+  const sentBy = new Map(sentRows.map((r) => [r.phone, r]));
+  const sentTimes = sentRows.map((r) => (r.sentAt ? new Date(r.sentAt).getTime() : null)).filter(Boolean);
+  const firstSent = sentTimes.length ? new Date(Math.min(...sentTimes)) : null;
+
+  const temps = ['hot', 'warm', 'cold'];
+  const byTemp = Object.fromEntries(temps.map((t) => [t, { sent: 0, clicked: 0, booked: 0, paid: 0 }]));
+  for (const r of sentRows) if (byTemp[r.temp]) byTemp[r.temp].sent += 1;
+
+  const channels = {};
+  let tagged = 0;
+  let booked = 0;
+  let paid = 0;
+  let clickedLeads = 0;
+  if (firstSent) {
+    const visits = await Visits.find({ utmCampaign: /^\s*anniversary\s*$/i, timestamp: { $gte: firstSent } }).select('visitorId utmSource utmMedium utmContent').lean();
+    const people = {};
+    const sentIds = new Map(sentRows.filter((r) => r.bookingId).map((r) => [r.bookingId, r]));
+    const clicked = new Set();
+    for (const v of visits) {
+      const key = String(v.utmSource || 'unknown').toLowerCase();
+      channels[key] ??= { visits: 0, people: 0 };
+      channels[key].visits += 1;
+      (people[key] ??= new Set()).add(v.visitorId || `v${channels[key].visits}`);
+      if (v.utmContent && sentIds.has(v.utmContent)) clicked.add(v.utmContent);
+    }
+    for (const k of Object.keys(channels)) channels[k].people = people[k].size;
+    clickedLeads = clicked.size;
+    for (const id of clicked) { const t = byTemp[sentIds.get(id).temp]; if (t) t.clicked += 1; }
+
+    const fresh = await Bookings.find({ bookingCreatedAt: { $gte: firstSent } }).select('bookingId clientPhone bookingCreatedAt utmCampaign').lean();
+    const bookedPhones = new Set();
+    for (const b of fresh) {
+      if (/^\s*anniversary\s*$/i.test(String(b.utmCampaign || ''))) tagged += 1;
+      const ph = digits(b.clientPhone);
+      const s = sentBy.get(ph);
+      if (s && b.bookingId !== s.bookingId && s.sentAt && new Date(b.bookingCreatedAt) >= new Date(s.sentAt)) bookedPhones.add(ph);
+    }
+    booked = bookedPhones.size;
+    for (const ph of bookedPhones) { const t = byTemp[sentBy.get(ph).temp]; if (t) t.booked += 1; }
+
+    const paidRows = await Bookings.find({ $or: [{ bookingStatus: 'paid' }, { 'paymentPlan.name': { $exists: true, $ne: null } }], updatedAt: { $gte: firstSent } }).select('clientPhone').lean();
+    const paidPhones = new Set(paidRows.map((b) => digits(b.clientPhone)).filter((ph) => sentBy.has(ph)));
+    paid = paidPhones.size;
+    for (const ph of paidPhones) { const t = byTemp[sentBy.get(ph).temp]; if (t) t.paid += 1; }
+  }
+
+  const months = Object.fromEntries(MONTH_KEYS.map((m) => [m, { completed: 0, hot: 0, warm: 0, cold: 0, sent: 0, pending: 0 }]));
+  if (typeof Bookings.aggregate === 'function') {
+    const from = new Date(Date.UTC(2026, 5, 1) - IST_MS);
+    const rows = await Bookings.aggregate([
+      { $match: { bookingCreatedAt: { $gte: from } } },
+      { $group: { _id: { $dateToString: { format: '%Y-%m', date: '$bookingCreatedAt', timezone: '+05:30' } }, completed: { $sum: { $cond: [{ $eq: ['$bookingStatus', 'completed'] }, 1, 0] } }, hot: { $sum: { $cond: [{ $eq: ['$leadTemperature.value', 'hot'] }, 1, 0] } }, warm: { $sum: { $cond: [{ $eq: ['$leadTemperature.value', 'warm'] }, 1, 0] } }, cold: { $sum: { $cond: [{ $eq: ['$leadTemperature.value', 'cold'] }, 1, 0] } } } },
+    ]);
+    for (const r of rows) if (months[r._id]) Object.assign(months[r._id], { completed: r.completed, hot: r.hot, warm: r.warm, cold: r.cold });
+  }
+  // Sent comes from the send log (a person who paid after the message has left the audience but was still sent to).
+  const ids = sentRows.map((r) => r.bookingId).filter(Boolean);
+  if (ids.length) {
+    const made = await Bookings.find({ bookingId: { $in: ids } }).select('bookingCreatedAt').lean();
+    for (const b of made) { const m = months[monthKey(b.bookingCreatedAt)]; if (m) m.sent += 1; }
+  }
+  for (const c of aud.audience) {
+    const m = months[monthKey(c.createdAt)];
+    if (m && !doneSetNow.has(c.phone)) m.pending += 1;
+  }
+
+  return {
+    since: firstSent,
+    clicks: { channels, clickedLeads, tagged },
+    booked,
+    paid,
+    byTemp,
+    months: MONTH_KEYS.map((key) => ({ key, ...months[key], unrated: Math.max(0, months[key].completed - months[key].hot - months[key].warm - months[key].cold) })),
   };
 }
 
@@ -197,7 +299,7 @@ export async function sendBatch({ limit, settings, deps = {}, send, gapMs = GAP_
   for (const c of batch) {
     let res;
     try {
-      res = await sender({ mobileNumber: c.phone, templateName: TEMPLATE_NAME, parameters: [firstName(c.name), BOOKING_LINK], campaignId: 'anniversary_utility' });
+      res = await sender({ mobileNumber: c.phone, templateName: TEMPLATE_NAME, parameters: [firstName(c.name), bookingLink('whatsapp', 'utility', c.bookingId)], campaignId: 'anniversary_utility' });
     } catch (err) {
       res = { success: false, error: err?.message || 'send threw' };
     }
