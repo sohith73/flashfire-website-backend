@@ -26,17 +26,46 @@ function parseRetryAfterMs(response) {
  * Retries on 429/5xx only when Discord or the network errors (not “rate limiting” we add).
  * @returns {{ ok: boolean, error?: string }}
  */
+const DISCORD_MAX_CHARS = 2000;
+
+/**
+ * Split text into pieces of at most `max` characters, preferring line breaks so a
+ * message is never cut mid-line and nothing is dropped.
+ */
+export function splitForDiscord(text, max = DISCORD_MAX_CHARS) {
+  const chunks = [];
+  let rest = String(text);
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf('\n', max);
+    if (cut < max / 2) cut = rest.lastIndexOf(' ', max);
+    if (cut < max / 2) cut = max;
+    chunks.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^[\n ]/, '');
+  }
+  if (rest.length) chunks.push(rest);
+  return chunks;
+}
+
+/**
+ * Sends the whole message. Anything over Discord's 2000 character limit goes out as
+ * several consecutive messages instead of being cut off.
+ * @returns {{ ok: boolean, error?: string }}
+ */
 export const DiscordConnect = async (url, message, usePrefix = true) => {
   if (!url) {
     console.warn('⚠️ Discord URL not provided. Message not sent:', message?.substring(0, 100));
     return { ok: false, error: 'no_url' };
   }
-
-  const DISCORD_MAX_CHARS = 2000;
-  let content = usePrefix ? `🚨 App Update: ${message}` : message;
-  if (typeof content === 'string' && content.length > DISCORD_MAX_CHARS) {
-    content = content.slice(0, DISCORD_MAX_CHARS - 15) + '\n…[truncated]';
+  const full = usePrefix ? `🚨 App Update: ${message}` : String(message);
+  const parts = splitForDiscord(full);
+  for (let i = 0; i < parts.length; i++) {
+    const r = await sendDiscordChunk(url, parts[i], message);
+    if (!r.ok) return r;
   }
+  return { ok: true };
+};
+
+async function sendDiscordChunk(url, content, message) {
   const preview = typeof message === 'string' ? message.substring(0, 120) : '[non-string]';
   console.log('📤 Sending Discord webhook:', preview);
 
@@ -91,7 +120,7 @@ export const DiscordConnect = async (url, message, usePrefix = true) => {
 
   console.error('❌ Error sending message to Discord (after retries):', lastError?.message || lastError);
   return { ok: false, error: lastError?.message || String(lastError) };
-};
+}
 
 // Convenience wrapper for meet/webhook notifications (avoids importing the server entry file and causing circular deps)
 export const DiscordConnectForMeet = async (message) => {

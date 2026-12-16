@@ -26,14 +26,14 @@ export default async function Contact(req, res) {
         const savedContact = await ContactUsModel.create(contactData);
 
         const discordMessage = {
-            "Message": "📧 New Contact Form Submission - Contact This Lead",
+            "Alert": "📧 New Contact Form Submission - Contact This Lead",
             "Source": "Contact Us Page",
             "Client Name": fullName,
             "Client E-Mail": email,
             "Client Mobile": phone || "Not provided",
             "Work Authorization": workAuthorization || "Not provided",
             "Company": company || "Not provided",
-            "Message": message.substring(0, 200) + (message.length > 200 ? "..." : "")
+            "Message": message
         };
 
         try {
