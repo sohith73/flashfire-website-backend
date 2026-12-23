@@ -6,6 +6,7 @@ import { CampaignBookingModel } from '../Schema_Models/CampaignBooking.js';
 import { EmailUnsubscribeModel } from '../Schema_Models/EmailUnsubscribe.js';
 import { prepareLeadEmail } from './EmailFooter.js';
 import { PageVisitModel } from '../Schema_Models/PageVisit.js';
+import { sendChristmasWhatsApp, getWhatsAppStatus } from './ChristmasWhatsApp.js';
 import { postAdminChannel } from './attendanceDiscord.js';
 import { applyPlainOptions, unsubscribeAsm, DESIGNED_SENDER, DESIGNED_SENDER_NAME } from '../Controllers/DesignedEmailTemplateController.js';
 
@@ -26,8 +27,8 @@ export const OFFER_END = '2026-12-25';
 // segments: who the daily send covers (hot, warm, cold are never limited, no-show and other share dailyLimit).
 // monthFrom / monthTo: only leads whose booking was made in that range (YYYY-MM, null = no bound).
 export const DEFAULT_SETTINGS = Object.freeze({
-  enabled: true, dailyLimit: 500, sendTime: '09:00', startDay: '2026-12-24', endDay: null,
-  segments: ['noshow', 'other'], monthFrom: null, monthTo: null, reminders: true,
+  enabled: true, dailyLimit: 500, sendTime: '21:00', startDay: '2026-12-23', endDay: null,
+  segments: ['noshow', 'other'], monthFrom: null, monthTo: null, reminders: true, whatsapp: true,
 });
 export const SEGMENTS = ['hot', 'warm', 'cold', 'noshow', 'other'];
 export const MAX_DAILY_LIMIT = 5000;
@@ -61,88 +62,84 @@ export const tagged = (path, templateKey, medium = 'christmas') =>
 // ---------------------------------------------------------------------------------------------------------------------
 const TEMPLATES = {
   hot: {
-    segment: 'hot', branded: true, number: '01',
-    subject: 'Your Christmas offer: Get 20% OFF Flashfire',
+    segment: 'hot', number: '01',
+    subject: 'Following up on your Flashfire consultation',
     body: [
-      { p: 'Still thinking about getting started with Flashfire?' },
-      { p: "We're making that decision a little easier this Christmas." },
-      { p: "For a limited time, we're offering an exclusive 20% discount on eligible Flashfire plans." },
-      { p: 'Let our team take care of your job search, from finding relevant opportunities and tailoring your resume to manually submitting applications on your behalf.' },
-      { p: 'You focus on preparing for interviews while we handle the applications.' },
-      { cta: 'Claim 20% OFF', lead: 'Claim your 20% discount here:', path: '/pricing' },
-      { p: 'Offer valid until December 25.' },
-      { p: "Let's make 2027 the year you take the next step in your career." },
+      { p: 'I wanted to check in after your consultation with Flashfire, and see whether you have decided on a plan yet.' },
+      { p: 'Until December 25, our eligible plans are 20% lower, so if you were waiting for a good moment to start, this week works.', live: true },
+      { p: 'Our team handles the job search for you: finding relevant roles, tailoring your resume and submitting the applications by hand. You spend your time preparing for interviews.' },
+      { link: 'The plans are here:', path: '/pricing', label: 'flashfirejobs.com/pricing' },
+      { p: 'If you have any questions, just reply to this email.' },
     ],
     sign: 'Best,',
   },
   warm: {
-    segment: 'warm', branded: true, number: '02',
-    subject: 'Start 2027 with a smarter job search - 20% OFF',
+    segment: 'warm', number: '02',
+    subject: 'A quick note about your job search',
     body: [
-      { p: 'How much time did you spend applying for jobs this year?' },
-      { p: 'Imagine starting the new year without having to spend hours searching for opportunities, tailoring resumes and filling out repetitive application forms.' },
-      { p: 'With Flashfire, you get:' },
-      { list: ['Job opportunities filtered according to your preferences', 'AI-optimized resumes tailored to job descriptions', 'Applications manually submitted by our dedicated team', 'A personalized application tracker to monitor your progress'] },
-      { p: "This Christmas, we're offering 20% OFF eligible Flashfire plans." },
-      { p: 'Let us handle the applications while you focus on your career.' },
-      { cta: 'Get started', lead: 'Get started:', path: '/pricing' },
-      { p: 'Offer ends December 25.' },
+      { p: 'How many hours did job applications take from you this year?' },
+      { p: 'With Flashfire, our team does that part for you:' },
+      { list: ['Roles filtered to your preferences', 'Your resume tailored to each job description', 'Applications submitted by hand by our team', 'A tracker so you can see where each one stands'] },
+      { p: 'For this week only, eligible plans are 20% lower (until December 25).', live: true },
+      { link: 'You can look at the plans here:', path: '/pricing', label: 'flashfirejobs.com/pricing' },
+      { p: 'Reply to this email if you want help picking one.' },
     ],
     sign: 'Happy Holidays,',
   },
   cold: {
-    segment: 'cold', branded: false, number: '03',
+    segment: 'cold', number: '03',
     subject: 'Still searching for your next job?',
     body: [
-      { p: "If you're still looking for your next career opportunity, we'd love to help." },
-      { p: 'At Flashfire, our dedicated team helps job seekers save time by finding relevant jobs, optimizing resumes and manually applying on their behalf.' },
-      { p: 'With our Executive plan, we can handle up to 1,200 job applications for you.' },
-      { p: "And as a Christmas special, we're offering 20% OFF eligible plans.", live: true },
-      { p: "If you're planning to accelerate your job search in 2027, now is a great time to explore Flashfire." },
-      { link: 'Learn more:', path: '/', label: 'https://www.flashfirejobs.com' },
+      { p: "If you're still looking for your next role, we'd be glad to help." },
+      { p: 'At Flashfire, our team finds relevant jobs, optimizes your resume and applies on your behalf. Our Executive plan covers up to 1,200 applications.' },
+      { p: 'Eligible plans are also 20% lower until December 25.', live: true },
+      { link: 'More about how it works:', path: '/', label: 'flashfirejobs.com' },
     ],
     sign: 'Happy Holidays,',
   },
   noshow: {
-    segment: 'noshow', branded: false, number: '04',
+    segment: 'noshow', number: '04',
     subject: 'Missed your Flashfire consultation? Let\u2019s reschedule.',
     body: [
       { p: "We noticed you couldn't make it to your scheduled consultation with Flashfire." },
       { p: 'No worries - we understand things get busy, especially during the holiday season.', alt: 'No worries - we understand things get busy.' },
-      { p: "We'd love to reconnect and discuss how our team can help you accelerate your job search." },
-      { p: "We're also offering a special 20% Christmas discount on eligible plans until December 25.", live: true },
-      { link: 'Book another consultation at a time that works for you:', path: '/book-a-demo' },
-      { p: 'Looking forward to speaking with you!' },
+      { p: "We'd love to reconnect and talk about how our team can help with your job search." },
+      { p: 'Eligible plans are also 20% lower until December 25.', live: true },
+      { link: 'You can book another time that works for you here:', path: '/book-a-demo', label: 'flashfirejobs.com/book-a-demo' },
+      { p: 'Looking forward to speaking with you.' },
     ],
     sign: 'Best,',
   },
   eve: {
-    segment: 'reminder', branded: true, number: '05',
-    subject: 'Your Christmas offer ends tomorrow',
+    segment: 'reminder', number: '05',
+    subject: 'Reminder about your Flashfire plan',
     body: [
-      { p: 'Just a quick reminder that our Christmas special is ending tomorrow.' },
-      { p: 'You still have a chance to get 20% OFF eligible Flashfire plans and let our dedicated team handle your job applications.' },
-      { p: 'Spend less time applying and more time preparing for interviews.' },
-      { cta: 'Claim your Christmas discount', lead: 'Claim your Christmas discount:', path: '/pricing' },
+      { p: 'A quick reminder that the 20% reduction on eligible Flashfire plans ends tomorrow, December 25.' },
+      { p: 'If you were planning to let our team handle your applications, you can still pick a plan until then.' },
+      { link: 'Plans:', path: '/pricing', label: 'flashfirejobs.com/pricing' },
+      { p: 'Reply here if you have questions.' },
     ],
     sign: 'Happy Holidays,',
   },
   final: {
-    segment: 'reminder', branded: true, number: '06',
-    subject: 'Final hours: Your 20% Flashfire discount ends tonight',
+    segment: 'reminder', number: '06',
+    subject: 'Last day for the Flashfire plan pricing',
     body: [
-      { p: 'Merry Christmas!' },
-      { p: 'Our exclusive 20% Christmas discount ends tonight.' },
-      { p: "If you've been waiting for the right time to get started with Flashfire, this is your chance to save on your job search." },
-      { p: "Let's start 2027 with a smarter approach to finding your next opportunity." },
-      { cta: 'Claim your offer', lead: 'Claim your offer:', path: '/pricing' },
+      { p: 'Merry Christmas.' },
+      { p: 'Today is the last day eligible Flashfire plans are 20% lower.' },
+      { p: "If you've been waiting for the right time to start, you can still do it today." },
+      { link: 'Plans:', path: '/pricing', label: 'flashfirejobs.com/pricing' },
     ],
     sign: 'Best,',
   },
 };
 export const TEMPLATE_KEYS = Object.keys(TEMPLATES);
 
-/** Every email is "Hi {name}," then these lines, then the sign-off. Returns { subject, html, text }. */
+/**
+ * Every email is "Hi {name}," then these lines, then the sign-off. Returns { subject, html, text }.
+ * All six are written to look like a person's mail, not a promotion: no card, banner or button, one plain link, and
+ * the 20% sits in a sentence instead of the subject. Gmail sorts on this look (and on sender history), so keep it so.
+ */
 export function renderEmail(key, name, { live = true } = {}) {
   const t = TEMPLATES[key];
   if (!t) throw new Error(`unknown template ${key}`);
@@ -151,41 +148,18 @@ export function renderEmail(key, name, { live = true } = {}) {
   const sign = live ? t.sign : 'Best,';
   const url = (l) => tagged(l.path, key, key === 'noshow' ? 'rebook' : 'christmas');
 
-  const text = [hi, ...lines.map((l) => (l.p ? l.p : l.list ? l.list.map((i) => `- ${i}`).join('\n') : `${l.lead || l.link} ${url(l)}`)), `${sign}\nTeam Flashfire`].join('\n\n');
+  const text = [hi, ...lines.map((l) => (l.p ? l.p : l.list ? l.list.map((i) => `- ${i}`).join('\n') : `${l.link} ${url(l)}`)), `${sign}\nTeam Flashfire`].join('\n\n');
 
-  if (!t.branded) {
-    const inner = [
-      `<p style="margin:0 0 14px;">${esc(hi)}</p>`,
-      ...lines.map((l) => {
-        if (l.p) return `<p style="margin:0 0 14px;">${esc(l.p)}</p>`;
-        if (l.list) return `<ul style="margin:0 0 14px;padding-left:20px;">${l.list.map((i) => `<li>${esc(i)}</li>`).join('')}</ul>`;
-        return `<p style="margin:0 0 14px;">${esc(l.lead || l.link)} <a href="${esc(url(l))}" style="color:#1155cc;">${esc(l.label || url(l))}</a></p>`;
-      }),
-      `<p style="margin:0;">${esc(sign)}<br/>Team Flashfire</p>`,
-    ].join('');
-    return { subject: t.subject, html: `<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#222222;">${inner}</div>`, text };
-  }
-
-  const P = 'margin:0 0 14px;font-size:15px;line-height:1.6;color:#d9d9de;';
   const inner = [
-    `<p style="${P}">${esc(hi)}</p>`,
+    `<p style="margin:0 0 14px;">${esc(hi)}</p>`,
     ...lines.map((l) => {
-      if (l.p) return `<p style="${P}">${esc(l.p)}</p>`;
-      if (l.list) return `<ul style="${P}padding-left:20px;">${l.list.map((i) => `<li style="margin:0 0 4px;">${esc(i)}</li>`).join('')}</ul>`;
-      return `<table role="presentation" cellpadding="0" cellspacing="0" align="center" style="margin:6px auto 18px;"><tr><td align="center" style="background:#f26b21;border-radius:8px;"><a href="${esc(url(l))}" style="display:inline-block;padding:14px 28px;font-family:Arial,Helvetica,sans-serif;font-size:16px;font-weight:700;color:#ffffff;text-decoration:none;">${esc(l.cta)}</a></td></tr></table>`;
+      if (l.p) return `<p style="margin:0 0 14px;">${esc(l.p)}</p>`;
+      if (l.list) return `<ul style="margin:0 0 14px;padding-left:20px;">${l.list.map((i) => `<li>${esc(i)}</li>`).join('')}</ul>`;
+      return `<p style="margin:0 0 14px;">${esc(l.link)} <a href="${esc(url(l))}">${esc(l.label)}</a></p>`;
     }),
-    `<p style="${P}margin:0;">${esc(sign)}<br/>Team Flashfire</p>`,
+    `<p style="margin:0;">${esc(sign)}<br/>Team Flashfire</p>`,
   ].join('');
-  const F = 'font-family:Arial,Helvetica,sans-serif;';
-  const html = `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f3f4f6;padding:24px 12px;"><tr><td align="center">`
-    + `<table role="presentation" width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;background:#1a1a1e;border-radius:16px;">`
-    + `<tr><td align="center" style="${F}padding:28px 32px 14px;font-size:22px;font-weight:700;letter-spacing:2px;color:#ffffff;">FLASHFIRE</td></tr>`
-    + `<tr><td align="center" style="${F}padding:6px 32px 0;font-size:12px;font-weight:700;letter-spacing:2px;color:#ff9a4d;border-top:1px solid #34343a;">CHRISTMAS SPECIAL</td></tr>`
-    + `<tr><td align="center" style="${F}padding:4px 32px 0;font-size:54px;line-height:1.1;font-weight:800;color:#ff8a3d;">20% OFF</td></tr>`
-    + `<tr><td align="center" style="${F}padding:4px 32px 18px;font-size:20px;font-weight:700;color:#ffffff;">New Year. New Career.</td></tr>`
-    + `<tr><td style="${F}padding:4px 36px 28px;">${inner}</td></tr>`
-    + `</table></td></tr></table>`;
-  return { subject: t.subject, html, text };
+  return { subject: t.subject, html: `<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#222222;">${inner}</div>`, text };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -357,6 +331,7 @@ export function validateSettings(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return bad('invalid_body', 'Send a JSON object');
   const out = {};
   if ('enabled' in input) { if (typeof input.enabled !== 'boolean') return bad('invalid_enabled', 'enabled must be true or false'); out.enabled = input.enabled; }
+  if ('whatsapp' in input) { if (typeof input.whatsapp !== 'boolean') return bad('invalid_whatsapp', 'whatsapp must be true or false'); out.whatsapp = input.whatsapp; }
   if ('reminders' in input) { if (typeof input.reminders !== 'boolean') return bad('invalid_reminders', 'reminders must be true or false'); out.reminders = input.reminders; }
   if ('dailyLimit' in input) {
     const n = input.dailyLimit;
@@ -474,6 +449,13 @@ export async function tickChristmasEmail({ now = new Date(), deps = {}, send, ga
       console.log(`[christmas] ${today} daily sent ${out.sent}, failed ${out.failed}${out.stopped ? ', stopped early' : ''}`);
       postAdminChannel(`🎄 **Christmas email daily send**: sent ${out.sent} today, ${out.failed} failed, ${Math.max(0, waiting.length - out.sent)} still waiting${out.stopped ? ' (stopped early, will retry)' : ''}.`)?.catch?.(() => {});
     }
+    if (s.whatsapp && (await claim('whatsapp', today, now))) {
+      const out = await sendChristmasWhatsApp({ deps, send: deps.waSend, gapMs: deps.waGapMs, now });
+      if (!out.stopped) await finish('whatsapp', today, { at: now, ...out });
+      results.whatsapp = out;
+      console.log(`[christmas] ${today} whatsapp sent ${out.sent}, failed ${out.failed}${out.stopped ? ', stopped early' : ''}`);
+      postAdminChannel(`🎄 **Christmas WhatsApp**: sent ${out.sent}, failed ${out.failed}${out.stopped ? ' (stopped early, will retry)' : ''}.`)?.catch?.(() => {});
+    }
     return { ran: Object.keys(results).length > 0, results };
   } catch (err) {
     console.error('[christmas] tick failed:', err?.message || err);
@@ -570,6 +552,7 @@ export async function getStatus(deps = {}, now = new Date()) {
     queue: waitingNow,
     months: Object.keys(monthMap).sort().map((key) => ({ key, ...monthMap[key] })),
     sent,
+    whatsapp: await getWhatsAppStatus(deps),
     scheduled: scheduledAt ? { count: sent.scheduled, sendAt: scheduledAt } : null,
     results,
     lastRunDay: lastDay,
