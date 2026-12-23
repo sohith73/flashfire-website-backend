@@ -1,5 +1,6 @@
 import cron from 'node-cron';
 import { tickAnniversaryBlast } from './AnniversaryBlast.js';
+import { tickChristmasEmail } from './ChristmasEmail.js';
 import { WorkflowLogModel } from '../Schema_Models/WorkflowLog.js';
 import { ScheduledEmailCampaignModel } from '../Schema_Models/ScheduledEmailCampaign.js';
 import { WhatsAppCampaignModel } from '../Schema_Models/WhatsAppCampaign.js';
@@ -1070,6 +1071,12 @@ export function startCronScheduler() {
   // batch is not done yet. Settings (on/off, daily limit, time, end date) live in the CRM's Anniversary tab.
   cron.schedule('* * * * *', async () => {
     await tickAnniversaryBlast();
+  }, { scheduled: true, timezone: IST_TIMEZONE });
+
+  // Every minute: the Christmas 2026 email campaign (Utils/ChristmasEmail.js). Runs the day's jobs once each, at the send
+  // time in AppSetting 'christmas_email' (default 9:00 IST, from 24 Dec).
+  cron.schedule('* * * * *', async () => {
+    await tickChristmasEmail();
   }, { scheduled: true, timezone: IST_TIMEZONE });
 
   // 9am + 9pm IST: post WhatsApp (WATI) send failures from the last 12h to Discord
