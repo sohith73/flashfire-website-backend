@@ -12,6 +12,7 @@ import express from 'express';
 import jwt from 'jsonwebtoken';
 import { getCrmJwtSecret } from '../Middlewares/CrmAuth.js';
 import { CrmUserModel } from '../Schema_Models/CrmUser.js';
+import { ChristmasWhatsAppSendModel } from '../Schema_Models/ChristmasWhatsAppSend.js';
 import { PageVisitModel } from '../Schema_Models/PageVisit.js';
 import { registerChristmasRoutes } from '../Routes/christmasRoutes.js';
 import { buildAudience, firstName, getSettings, getStatus, renderEmail, saveSettings, scheduleRatedBatch, sendTo, tickChristmasEmail, validateSettings, TEMPLATE_KEYS } from '../Utils/ChristmasEmail.js';
@@ -23,6 +24,7 @@ process.env.UNSUBSCRIBE_SECRET ||= 'test-only-secret';
 const RUN = Math.random().toString(36).slice(2, 8);
 const PFX = `xm${RUN}`;
 const D = `xm-${RUN}.test.invalid`;
+const PHONE_PFX = `88${String(parseInt(RUN, 36) % 100000).padStart(5, '0')}`;
 const IST = 5.5 * 3600 * 1000;
 const at = (day, hh, mm = 0) => new Date(Date.UTC(Number(day.slice(0, 4)), Number(day.slice(5, 7)) - 1, Number(day.slice(8, 10)), hh, mm) - IST);
 let n = 0;
@@ -31,6 +33,11 @@ const deps = {
   Bookings: { find: (q) => CampaignBookingModel.find({ ...q, bookingId: { $regex: `^${PFX}-` } }) },
   Unsub: { find: (q) => EmailUnsubscribeModel.find({ ...q, email: { $regex: `@${D}$` } }) },
   Visits: { find: (q) => PageVisitModel.find({ ...q, visitorId: { $regex: `^${PFX}-` } }) },
+  WaSends: {
+    find: (q) => ChristmasWhatsAppSendModel.find({ ...q, phone: { $regex: `^${PHONE_PFX}` } }),
+    countDocuments: (q) => ChristmasWhatsAppSendModel.countDocuments({ ...q, phone: { $regex: `^${PHONE_PFX}` } }),
+    updateOne: (...a) => ChristmasWhatsAppSendModel.updateOne(...a),
+  },
   Sends: {
     find: (q) => ChristmasSendModel.find({ ...q, email: { $regex: `@${D}$` } }),
     countDocuments: (q) => ChristmasSendModel.countDocuments({ ...q, email: { $regex: `@${D}$` } }),
@@ -44,7 +51,7 @@ function lead(over = {}) {
     bookingId: `${PFX}-bk-${n}`,
     clientName: `Lead${n} Person`,
     clientEmail: `lead${n}@${D}`,
-    clientPhone: `88${String(parseInt(RUN, 36) % 100000).padStart(5, '0')}${String(n).padStart(4, '0')}`,
+    clientPhone: `${PHONE_PFX}${String(n).padStart(4, '0')}`,
     calendlyEventUri: `https://example.invalid/e/${PFX}-${n}`,
     utmSource: 'test',
     bookingStatus: 'completed',
@@ -59,6 +66,7 @@ const okSend = async (msg) => { log.push(msg); return { success: true }; };
 async function cleanup() {
   await Promise.all([
     CampaignBookingModel.deleteMany({ bookingId: { $regex: `^${PFX}-` } }),
+    ChristmasWhatsAppSendModel.deleteMany({ phone: { $regex: `^${PHONE_PFX}` } }),
     ChristmasSendModel.deleteMany({ email: { $regex: `@${D}$` } }),
     EmailUnsubscribeModel.deleteMany({ email: { $regex: `@${D}$` } }),
     AppSettingModel.deleteMany({ key: { $in: ['christmas_email', 'christmas_email_run'] } }),
@@ -110,12 +118,15 @@ describe('copy', () => {
     assert.equal(firstName('12345'), 'there');
   });
 
-  it('hot and warm are the branded offer with one button; cold and no-show are plain', () => {
-    const hot = renderEmail('hot', 'A').html;
-    assert.match(hot, /20% OFF/);
-    assert.equal((hot.match(/<a /g) || []).length, 1);
-    assert.match(hot, /flashfirejobs\.com\/pricing\?utm_source=email&amp;utm_medium=christmas&amp;utm_campaign=christmas2026&amp;utm_content=hot/);
-    assert.ok(!renderEmail('cold', 'A').html.includes('background:#1a1a1e'));
+  it('every email is plain, one link, no banner or button, and the 20% is not in the subject', () => {
+    for (const key of TEMPLATE_KEYS) {
+      const r = renderEmail(key, 'A');
+      assert.equal((r.html.match(/<a /g) || []).length, 1, `${key} has one link`);
+      assert.ok(!/<table|<img|background:|font-size:(1[6-9]|[2-9]\d)px/.test(r.html), `${key} has no card, image or big type`);
+      assert.ok(!/%|off|discount|offer|claim|limited/i.test(r.subject), `${key} subject reads like a promo`);
+    }
+    assert.match(renderEmail('hot', 'A').text, /20% lower/);
+    assert.match(renderEmail('hot', 'A').html, /flashfirejobs\.com\/pricing\?utm_source=email&amp;utm_medium=christmas&amp;utm_campaign=christmas2026&amp;utm_content=hot/);
     assert.match(renderEmail('noshow', 'A').html, /book-a-demo\?utm_source=email&amp;utm_medium=rebook/);
   });
 
@@ -123,7 +134,7 @@ describe('copy', () => {
     const noUrls = (t) => t.replace(/https?:\/\/\S+/g, '');
     const live = noUrls(renderEmail('cold', 'A', { live: true }).text);
     const over = noUrls(renderEmail('cold', 'A', { live: false }).text);
-    assert.match(live, /20% OFF/);
+    assert.match(live, /20% lower/);
     assert.ok(!/20%|Christmas/.test(over));
     const ns = noUrls(renderEmail('noshow', 'A', { live: false }).text);
     assert.ok(!/20%|Christmas|holiday/i.test(ns));
@@ -212,7 +223,7 @@ describe('daily tick', () => {
       lead({ bookingStatus: 'no-show' }), lead({ bookingStatus: 'no-show' }),
       lead({ bookingStatus: 'scheduled' }), lead({ bookingStatus: 'canceled' }), lead({ bookingStatus: 'not-scheduled' }),
     ]);
-    await AppSettingModel.updateOne({ key: 'christmas_email' }, { $set: { value: { dailyLimit: 3 } } }, { upsert: true });
+    await AppSettingModel.updateOne({ key: 'christmas_email' }, { $set: { value: { dailyLimit: 3, sendTime: '09:00', startDay: '2026-12-24', whatsapp: false } } }, { upsert: true });
   };
 
   it('does nothing before the start day or before 9 AM IST', async () => {
@@ -303,6 +314,7 @@ describe('settings and who the daily send covers', () => {
       lead({ bookingStatus: 'canceled', bookingCreatedAt: new Date(Date.UTC(2026, 8, 10)) }), // September
       lead({ ...rated('hot'), bookingCreatedAt: new Date(Date.UTC(2026, 8, 11)) }),
     ]);
+    await saveSettings({ sendTime: '09:00', startDay: '2026-12-24', whatsapp: false }, ADMIN);
   };
   const keys = () => log.map((m) => m.customArgs.template).sort();
 
@@ -367,7 +379,62 @@ describe('status', () => {
     assert.equal(st.results.bySegment.hot.sent, 1);
     assert.equal(st.templates.find((t) => t.key === 'hot').visits, 1);
     assert.equal(st.months.find((m) => m.key === '2026-08').waiting, 2);
-    assert.deepEqual(st.nextSend, { day: '2026-12-24', time: '09:00' });
+    assert.deepEqual(st.nextSend, { day: '2026-12-24', time: '21:00' });
+  });
+});
+
+describe('whatsapp', () => {
+  const wlog = [];
+  const waOk = async (a) => { wlog.push(a); return { success: true }; };
+  const waDeps = (extra = {}) => ({ ...deps, waSend: waOk, waGapMs: 0, ...extra });
+  const setup = async () => {
+    wlog.length = 0;
+    await CampaignBookingModel.create([
+      lead({ ...rated('hot') }), lead({ ...rated('warm') }), lead({ ...rated('cold') }),
+      lead({ ...rated('hot'), bookingStatus: 'paid' }),
+      lead({ bookingStatus: 'no-show' }),
+    ]);
+  };
+
+  it('sends the follow-up to hot and warm, the plan details to cold, and never twice', async () => {
+    await setup();
+    const out = await tickChristmasEmail({ now: at('2026-12-23', 21, 0), deps: waDeps(), send: okSend });
+    assert.equal(out.results.whatsapp.sent, 3);
+    const by = (t) => wlog.filter((a) => a.templateName === t).length;
+    assert.equal(by('flashfire_plan_followup_u'), 2);
+    assert.equal(by('flashfire_plan_info_u'), 1);
+    assert.ok(wlog.every((a) => a.parameters[0].length && /utm_source=whatsapp&utm_medium=utility&utm_campaign=christmas2026&utm_content=wa_(hot|warm|cold)$/.test(a.parameters[1])));
+    wlog.length = 0;
+    await tickChristmasEmail({ now: at('2026-12-24', 21, 0), deps: waDeps(), send: okSend });
+    assert.equal(wlog.length, 0, 'everyone already has it');
+  });
+
+  it('is not sent before 9 PM or when switched off', async () => {
+    await setup();
+    assert.equal((await tickChristmasEmail({ now: at('2026-12-23', 20, 59), deps: waDeps(), send: okSend })).ran, false);
+    await saveSettings({ whatsapp: false }, ADMIN);
+    const out = await tickChristmasEmail({ now: at('2026-12-23', 21, 0), deps: waDeps(), send: okSend });
+    assert.equal(out.results.whatsapp, undefined);
+    assert.equal(wlog.length, 0);
+  });
+
+  it('retries a failed phone later, and a run of failures stops without charging the phones', async () => {
+    await setup();
+    let calls = 0;
+    const flaky = async (a) => { calls += 1; return calls === 1 ? { success: false, error: 'boom' } : waOk(a); };
+    const first = await tickChristmasEmail({ now: at('2026-12-23', 21, 0), deps: waDeps({ waSend: flaky }), send: okSend });
+    assert.equal(first.results.whatsapp.sent, 2);
+    assert.equal(first.results.whatsapp.failed, 1);
+    await tickChristmasEmail({ now: at('2026-12-24', 21, 0), deps: waDeps(), send: okSend });
+    assert.equal(wlog.length, 3, 'two the first night, the failed one the next');
+    assert.equal(await ChristmasWhatsAppSendModel.countDocuments({ phone: { $regex: `^${PHONE_PFX}` }, status: 'sent' }), 3);
+  });
+
+  it('shows up in the status', async () => {
+    await setup();
+    await tickChristmasEmail({ now: at('2026-12-23', 21, 0), deps: waDeps(), send: okSend });
+    const st = await getStatus(deps, at('2026-12-24', 12));
+    assert.deepEqual(st.whatsapp, { audience: 3, sent: 3, failed: 0, waiting: 0 });
   });
 });
 
