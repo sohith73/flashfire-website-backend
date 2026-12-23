@@ -5,6 +5,7 @@ import { ChristmasSendModel } from '../Schema_Models/ChristmasSend.js';
 import { CampaignBookingModel } from '../Schema_Models/CampaignBooking.js';
 import { EmailUnsubscribeModel } from '../Schema_Models/EmailUnsubscribe.js';
 import { prepareLeadEmail } from './EmailFooter.js';
+import { PageVisitModel } from '../Schema_Models/PageVisit.js';
 import { postAdminChannel } from './attendanceDiscord.js';
 import { applyPlainOptions, unsubscribeAsm, DESIGNED_SENDER, DESIGNED_SENDER_NAME } from '../Controllers/DesignedEmailTemplateController.js';
 
@@ -22,7 +23,14 @@ export const CAMPAIGN = 'christmas2026';
 export const SETTINGS_KEY = 'christmas_email';
 const RUN_KEY = 'christmas_email_run';
 export const OFFER_END = '2026-12-25';
-export const DEFAULT_SETTINGS = Object.freeze({ enabled: true, dailyLimit: 500, sendTime: '09:00', startDay: '2026-12-24' });
+// segments: who the daily send covers (hot, warm, cold are never limited, no-show and other share dailyLimit).
+// monthFrom / monthTo: only leads whose booking was made in that range (YYYY-MM, null = no bound).
+export const DEFAULT_SETTINGS = Object.freeze({
+  enabled: true, dailyLimit: 500, sendTime: '09:00', startDay: '2026-12-24', endDay: null,
+  segments: ['noshow', 'other'], monthFrom: null, monthTo: null, reminders: true,
+});
+export const SEGMENTS = ['hot', 'warm', 'cold', 'noshow', 'other'];
+export const MAX_DAILY_LIMIT = 5000;
 export const MAX_ATTEMPTS = 3;
 const LOCK_MS = 2 * 60 * 60 * 1000;
 const MAX_CONSECUTIVE_FAILS = 12;
@@ -211,6 +219,7 @@ export async function buildAudience(deps = {}) {
     const temp = b.leadTemperature?.value;
     const segment = TEMPS.includes(temp) ? temp : b.bookingStatus === 'no-show' ? 'noshow' : 'other';
     const cand = { email, name: b.clientName, segment, bookingId: b.bookingId, at: b.bookingCreatedAt ? new Date(b.bookingCreatedAt).getTime() : 0 };
+    cand.month = cand.at ? new Date(cand.at + IST_MS).toISOString().slice(0, 7) : null;
     const prev = best.get(email);
     if (!prev || RANK[segment] < RANK[prev.segment] || (RANK[segment] === RANK[prev.segment] && cand.at > prev.at)) best.set(email, cand);
   }
@@ -220,6 +229,8 @@ export async function buildAudience(deps = {}) {
 }
 
 const FIRST_TOUCH = ['hot', 'warm', 'cold', 'noshow'];
+/** Segments that share the daily limit. Rated leads (hot, warm, cold) are not limited. */
+const LIMITED = ['noshow', 'other'];
 async function handledSet(deps, templateKeys) {
   const Sends = deps.Sends ?? ChristmasSendModel;
   const rows = await Sends.find({ templateKey: { $in: templateKeys } }).select('email status attempts').lean();
@@ -332,6 +343,65 @@ export async function scheduleRatedBatch({ sendAt, deps = {}, send, now = new Da
 // Settings, status, daily tick
 // ---------------------------------------------------------------------------------------------------------------------
 
+const validDay = (d) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(d || ''));
+  if (!m) return false;
+  const x = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  return x.getUTCFullYear() === Number(m[1]) && x.getUTCMonth() === Number(m[2]) - 1 && x.getUTCDate() === Number(m[3]);
+};
+const validMonth = (m) => /^\d{4}-(0[1-9]|1[0-2])$/.test(String(m || ''));
+const bad = (code, message) => ({ ok: false, status: 422, code, message });
+
+/** Check an admin's update. Returns { ok: true, value } with only the fields sent, or { ok: false, status, code, message }. */
+export function validateSettings(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return bad('invalid_body', 'Send a JSON object');
+  const out = {};
+  if ('enabled' in input) { if (typeof input.enabled !== 'boolean') return bad('invalid_enabled', 'enabled must be true or false'); out.enabled = input.enabled; }
+  if ('reminders' in input) { if (typeof input.reminders !== 'boolean') return bad('invalid_reminders', 'reminders must be true or false'); out.reminders = input.reminders; }
+  if ('dailyLimit' in input) {
+    const n = input.dailyLimit;
+    if (!Number.isInteger(n) || n < 1 || n > MAX_DAILY_LIMIT) return bad('invalid_daily_limit', `dailyLimit must be a whole number from 1 to ${MAX_DAILY_LIMIT}`);
+    out.dailyLimit = n;
+  }
+  if ('sendTime' in input) {
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(input.sendTime))) return bad('invalid_send_time', 'sendTime must look like 09:00 (24 hour clock, IST)');
+    out.sendTime = input.sendTime;
+  }
+  for (const k of ['startDay', 'endDay']) {
+    if (!(k in input)) continue;
+    const v = input[k] === '' ? null : input[k];
+    if (v !== null && !validDay(v)) return bad(`invalid_${k === 'startDay' ? 'start_day' : 'end_day'}`, `${k} must look like 2026-12-24`);
+    if (k === 'startDay' && v === null) return bad('invalid_start_day', 'startDay is required');
+    out[k] = v;
+  }
+  if ('segments' in input) {
+    const seg = input.segments;
+    if (!Array.isArray(seg) || seg.length === 0 || !seg.every((x) => SEGMENTS.includes(x))) return bad('invalid_segments', `segments must be a non-empty list of ${SEGMENTS.join(', ')}`);
+    out.segments = SEGMENTS.filter((x) => seg.includes(x));
+  }
+  for (const k of ['monthFrom', 'monthTo']) {
+    if (!(k in input)) continue;
+    const v = input[k] === '' ? null : input[k];
+    if (v !== null && !validMonth(v)) return bad(`invalid_${k === 'monthFrom' ? 'month_from' : 'month_to'}`, `${k} must look like 2026-08`);
+    out[k] = v;
+  }
+  if (Object.keys(out).length === 0) return bad('nothing_to_save', 'Send at least one setting to change');
+  return { ok: true, value: out };
+}
+
+export async function saveSettings(input, by) {
+  const checked = validateSettings(input);
+  if (!checked.ok) return checked;
+  const before = await getSettings();
+  const next = { ...before, ...checked.value };
+  if (next.endDay && next.endDay < next.startDay) return bad('invalid_end_day', 'endDay is before startDay');
+  if (next.monthFrom && next.monthTo && next.monthFrom > next.monthTo) return bad('invalid_months', 'monthFrom is after monthTo');
+  await AppSettingModel.updateOne({ key: SETTINGS_KEY }, { $set: { value: next, updatedBy: by || null, updatedAt: new Date() } }, { upsert: true });
+  return { ok: true, settings: next, before };
+}
+
+const inMonths = (c, s) => (!s.monthFrom || (c.month && c.month >= s.monthFrom)) && (!s.monthTo || (c.month && c.month <= s.monthTo));
+
 export async function getSettings() {
   const row = await AppSettingModel.findOne({ key: SETTINGS_KEY }).select('value').lean();
   return { ...DEFAULT_SETTINGS, ...(row?.value || {}) };
@@ -366,13 +436,13 @@ export async function tickChristmasEmail({ now = new Date(), deps = {}, send, ga
   try {
     const s = await getSettings();
     const today = istDay(now);
-    if (!s.enabled || istClock(now) < s.sendTime || today < s.startDay) return { ran: false, reason: 'not_due' };
+    if (!s.enabled || istClock(now) < s.sendTime || today < s.startDay || (s.endDay && today > s.endDay)) return { ran: false, reason: 'not_due' };
     const results = {};
     const live = today <= OFFER_END;
 
     const jobs = [];
-    if (today === '2026-12-24') jobs.push({ job: 'eve', key: 'eve' });
-    if (today === '2026-12-25') jobs.push({ job: 'final', key: 'final' });
+    if (s.reminders && today === '2026-12-24') jobs.push({ job: 'eve', key: 'eve' });
+    if (s.reminders && today === '2026-12-25') jobs.push({ job: 'final', key: 'final' });
     for (const { job, key } of jobs) {
       if (!(await claim(job, today, now))) continue;
       const list = await reminderAudience(deps);
@@ -382,30 +452,127 @@ export async function tickChristmasEmail({ now = new Date(), deps = {}, send, ga
       postAdminChannel(`🎄 **Christmas email ${key}**: sent ${out.sent}, failed ${out.failed}${out.stopped ? ' (stopped early, will retry)' : ''}.`)?.catch?.(() => {});
     }
 
-    if (await claim('others', today, now)) {
+    if (await claim('daily', today, now)) {
       const Sends = deps.Sends ?? ChristmasSendModel;
-      const already = await Sends.countDocuments({ day: today, segment: { $in: ['noshow', 'other'] }, status: { $in: ['sent', 'scheduled'] } });
+      const already = await Sends.countDocuments({ day: today, segment: { $in: LIMITED }, status: { $in: ['sent', 'scheduled'] } });
       let room = Math.max(0, s.dailyLimit - already);
       const { audience } = await buildAudience(deps);
       const done = await handledSet(deps, FIRST_TOUCH);
-      const waiting = audience.filter((c) => (c.segment === 'noshow' || c.segment === 'other') && !done.has(c.email));
+      const waiting = audience.filter((c) => s.segments.includes(c.segment) && inMonths(c, s) && !done.has(c.email));
       const out = { sent: 0, failed: 0, skipped: 0, stopped: false, attempted: 0 };
-      for (const group of [waiting.filter((c) => c.segment === 'noshow'), waiting.filter((c) => c.segment === 'other')]) {
-        if (room <= 0 || out.stopped) break;
-        const key = firstTouchKey(group[0]?.segment ?? 'other');
-        const r = await sendTo(group, key, { limit: room, day: today, now, deps, send, gapMs, live });
+      for (const seg of SEGMENTS) {
+        const group = waiting.filter((c) => c.segment === seg);
+        const limited = LIMITED.includes(seg);
+        if (!group.length || (limited && room <= 0)) continue;
+        const r = await sendTo(group, firstTouchKey(seg), { limit: limited ? room : Infinity, day: today, now, deps, send, gapMs, live });
         for (const k of ['sent', 'failed', 'skipped', 'attempted']) out[k] += r[k];
-        out.stopped = r.stopped;
-        room -= r.sent;
+        if (limited) room -= r.sent;
+        if (r.stopped) { out.stopped = true; break; }
       }
-      if (!out.stopped) await finish('others', today, { at: now, ...out, left: Math.max(0, waiting.length - out.sent) });
-      results.others = out;
-      console.log(`[christmas] ${today} others sent ${out.sent}, failed ${out.failed}${out.stopped ? ', stopped early' : ''}`);
-      postAdminChannel(`🎄 **Christmas email (everyone else)**: sent ${out.sent} today, ${out.failed} failed, ${Math.max(0, waiting.length - out.sent)} still waiting${out.stopped ? ' (stopped early, will retry)' : ''}.`)?.catch?.(() => {});
+      if (!out.stopped) await finish('daily', today, { at: now, ...out, left: Math.max(0, waiting.length - out.sent) });
+      results.daily = out;
+      console.log(`[christmas] ${today} daily sent ${out.sent}, failed ${out.failed}${out.stopped ? ', stopped early' : ''}`);
+      postAdminChannel(`🎄 **Christmas email daily send**: sent ${out.sent} today, ${out.failed} failed, ${Math.max(0, waiting.length - out.sent)} still waiting${out.stopped ? ' (stopped early, will retry)' : ''}.`)?.catch?.(() => {});
     }
     return { ran: Object.keys(results).length > 0, results };
   } catch (err) {
     console.error('[christmas] tick failed:', err?.message || err);
     return { ran: false, reason: 'error', error: err?.message };
   }
+}
+
+const TEMPLATE_INFO = TEMPLATE_KEYS.map((key) => ({ key, number: TEMPLATES[key].number, subject: TEMPLATES[key].subject, segment: TEMPLATES[key].segment }));
+
+/** Everything the CRM tab shows: settings, queue, what has gone out, and what it produced. */
+export async function getStatus(deps = {}, now = new Date()) {
+  const Sends = deps.Sends ?? ChristmasSendModel;
+  const Bookings = deps.Bookings ?? CampaignBookingModel;
+  const Visits = deps.Visits ?? PageVisitModel;
+  const settings = await getSettings();
+  const { audience, skipped } = await buildAudience(deps);
+  const done = await handledSet(deps, FIRST_TOUCH);
+  const today = istDay(now);
+
+  const rows = await Sends.find({}).select('email segment templateKey status day sendAt sentAt batchId').lean();
+  // A scheduled send whose time has passed has gone out.
+  for (const r of rows) if (r.status === 'scheduled' && r.sendAt && new Date(r.sendAt) <= now) r.status = 'sent';
+  const count = (f) => rows.filter(f).length;
+  const sent = {
+    total: count((r) => r.status === 'sent'),
+    scheduled: count((r) => r.status === 'scheduled'),
+    failed: count((r) => r.status === 'failed'),
+    today: count((r) => r.status === 'sent' && r.day === today),
+  };
+  const sched = rows.filter((r) => r.status === 'scheduled');
+  const scheduledAt = sched.length ? new Date(Math.min(...sched.map((r) => new Date(r.sendAt).getTime()))) : null;
+
+  const segs = Object.fromEntries(SEGMENTS.map((k) => [k, { audience: 0, handled: 0, waiting: 0 }]));
+  const monthMap = {};
+  for (const c of audience) {
+    const isDone = done.has(c.email);
+    segs[c.segment].audience += 1;
+    segs[c.segment][isDone ? 'handled' : 'waiting'] += 1;
+    if (c.month) {
+      const m = (monthMap[c.month] ??= Object.fromEntries(SEGMENTS.map((k) => [k, 0])));
+      m[c.segment] += 1;
+      m.handled = (m.handled ?? 0) + (isDone ? 1 : 0);
+      m.waiting = (m.waiting ?? 0) + (isDone ? 0 : 1);
+    }
+  }
+  const selected = audience.filter((c) => settings.segments.includes(c.segment) && inMonths(c, settings) && !done.has(c.email));
+  const waitingNow = { total: selected.length, ...Object.fromEntries(SEGMENTS.map((k) => [k, selected.filter((c) => c.segment === k).length])) };
+
+  // What it produced: visits tagged with the campaign, and new bookings or payments from people we emailed.
+  const sentRows = rows.filter((r) => r.status === 'sent' || r.status === 'scheduled');
+  const when = new Map();
+  for (const r of sentRows) { const t = new Date(r.sentAt || r.sendAt).getTime(); if (!when.has(r.email) || t < when.get(r.email).t) when.set(r.email, { t, segment: r.segment }); }
+  const firstSent = sentRows.length ? new Date(Math.min(...sentRows.map((r) => new Date(r.sentAt || r.sendAt).getTime()))) : null;
+  const perTpl = Object.fromEntries(TEMPLATE_KEYS.map((k) => [k, { scheduled: 0, sent: 0, failed: 0, visits: 0, people: 0 }]));
+  for (const r of rows) if (perTpl[r.templateKey]) perTpl[r.templateKey][r.status] += 1;
+  const results = { visits: 0, people: 0, booked: 0, paid: 0, tagged: 0, bySegment: Object.fromEntries(['hot', 'warm', 'cold', 'noshow', 'other'].map((k) => [k, { sent: 0, booked: 0, paid: 0 }])) };
+  for (const v of when.values()) if (results.bySegment[v.segment]) results.bySegment[v.segment].sent += 1;
+  if (firstSent && firstSent <= now) {
+    const visits = await Visits.find({ utmCampaign: CAMPAIGN, timestamp: { $gte: firstSent } }).select('visitorId utmContent').lean();
+    const who = new Set();
+    const whoBy = {};
+    for (const v of visits) {
+      results.visits += 1;
+      who.add(v.visitorId);
+      if (perTpl[v.utmContent]) { perTpl[v.utmContent].visits += 1; (whoBy[v.utmContent] ??= new Set()).add(v.visitorId); }
+    }
+    results.people = who.size;
+    for (const k of Object.keys(whoBy)) perTpl[k].people = whoBy[k].size;
+    const fresh = await Bookings.find({ bookingCreatedAt: { $gte: firstSent } }).select('clientEmail bookingCreatedAt utmCampaign').lean();
+    const bookedBy = new Set();
+    for (const b of fresh) {
+      if (b.utmCampaign === CAMPAIGN) results.tagged += 1;
+      const w = when.get(normEmail(b.clientEmail));
+      if (w && new Date(b.bookingCreatedAt).getTime() >= w.t) bookedBy.add(normEmail(b.clientEmail));
+    }
+    results.booked = bookedBy.size;
+    for (const e of bookedBy) results.bySegment[when.get(e).segment].booked += 1;
+    const paidRows = await Bookings.find({ $or: [{ bookingStatus: 'paid' }, { 'paymentPlan.name': { $exists: true, $ne: null } }], updatedAt: { $gte: firstSent } }).select('clientEmail').lean();
+    const paidBy = new Set(paidRows.map((b) => normEmail(b.clientEmail)).filter((e) => when.has(e)));
+    results.paid = paidBy.size;
+    for (const e of paidBy) results.bySegment[when.get(e).segment].paid += 1;
+  }
+
+  const run = await AppSettingModel.findOne({ key: RUN_KEY }).select('value').lean();
+  const lastDay = run?.value?.daily?.doneDay ?? null;
+  const next = settings.enabled && waitingNow.total > 0 && (!settings.endDay || today <= settings.endDay);
+  const day = lastDay === today ? new Date(new Date(`${today}T00:00:00.000Z`).getTime() + 86400000).toISOString().slice(0, 10) : today;
+  const nextDay = day < settings.startDay ? settings.startDay : day;
+  return {
+    settings,
+    offerEnd: OFFER_END,
+    templates: TEMPLATE_INFO.map((t) => ({ ...t, ...perTpl[t.key] })),
+    audience: { total: audience.length, segments: segs, skipped },
+    queue: waitingNow,
+    months: Object.keys(monthMap).sort().map((key) => ({ key, ...monthMap[key] })),
+    sent,
+    scheduled: scheduledAt ? { count: sent.scheduled, sendAt: scheduledAt } : null,
+    results,
+    lastRunDay: lastDay,
+    nextSend: next && (!settings.endDay || nextDay <= settings.endDay) ? { day: nextDay, time: settings.sendTime } : null,
+  };
 }

@@ -245,6 +245,7 @@ import express from 'express';
 import { registerAttendanceRoutes } from "./Routes/attendanceRoutes.js";
 import { registerDeductionRoutes } from "./Routes/deductionRoutes.js";
 import { registerAnniversaryRoutes } from "./Routes/anniversaryRoutes.js";
+import { registerChristmasRoutes } from "./Routes/christmasRoutes.js";
 import { registerBdaProfileRoutes } from "./Routes/bdaProfileRoutes.js";
 import { registerLeaveRoutes } from "./Routes/leaveRoutes.js";
 import { registerSalesAllocationRoutes } from "./Routes/salesAllocationRoutes.js";
@@ -477,6 +478,7 @@ export default function Routes(app) {
   // Deductions ledger, waive and activate, payroll pull. Inert while DEDUCTIONS_MODE is unset or off.
   registerDeductionRoutes(app);
 registerAnniversaryRoutes(app);
+registerChristmasRoutes(app);
   // BDA registry admin (aliases, leave days, tracked flag).
   registerBdaProfileRoutes(app);
   // Leave requests: a BDA asks, an admin approves, approval waives that day's deductions.

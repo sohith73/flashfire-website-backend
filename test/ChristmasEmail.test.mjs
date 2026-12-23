@@ -8,7 +8,13 @@ import { AppSettingModel } from '../Schema_Models/AppSetting.js';
 import { ChristmasSendModel } from '../Schema_Models/ChristmasSend.js';
 import { CampaignBookingModel } from '../Schema_Models/CampaignBooking.js';
 import { EmailUnsubscribeModel } from '../Schema_Models/EmailUnsubscribe.js';
-import { buildAudience, firstName, renderEmail, scheduleRatedBatch, sendTo, tickChristmasEmail, TEMPLATE_KEYS } from '../Utils/ChristmasEmail.js';
+import express from 'express';
+import jwt from 'jsonwebtoken';
+import { getCrmJwtSecret } from '../Middlewares/CrmAuth.js';
+import { CrmUserModel } from '../Schema_Models/CrmUser.js';
+import { PageVisitModel } from '../Schema_Models/PageVisit.js';
+import { registerChristmasRoutes } from '../Routes/christmasRoutes.js';
+import { buildAudience, firstName, getSettings, getStatus, renderEmail, saveSettings, scheduleRatedBatch, sendTo, tickChristmasEmail, validateSettings, TEMPLATE_KEYS } from '../Utils/ChristmasEmail.js';
 
 isolateExternalServices();
 for (const k of ['DISCORD_BDA_ADMIN_WEBHOOK_URL']) process.env[k] = '';
@@ -24,6 +30,7 @@ let n = 0;
 const deps = {
   Bookings: { find: (q) => CampaignBookingModel.find({ ...q, bookingId: { $regex: `^${PFX}-` } }) },
   Unsub: { find: (q) => EmailUnsubscribeModel.find({ ...q, email: { $regex: `@${D}$` } }) },
+  Visits: { find: (q) => PageVisitModel.find({ ...q, visitorId: { $regex: `^${PFX}-` } }) },
   Sends: {
     find: (q) => ChristmasSendModel.find({ ...q, email: { $regex: `@${D}$` } }),
     countDocuments: (q) => ChristmasSendModel.countDocuments({ ...q, email: { $regex: `@${D}$` } }),
@@ -55,12 +62,33 @@ async function cleanup() {
     ChristmasSendModel.deleteMany({ email: { $regex: `@${D}$` } }),
     EmailUnsubscribeModel.deleteMany({ email: { $regex: `@${D}$` } }),
     AppSettingModel.deleteMany({ key: { $in: ['christmas_email', 'christmas_email_run'] } }),
+    PageVisitModel.deleteMany({ visitorId: { $regex: `^${PFX}-` } }),
+    CrmUserModel.deleteMany({ email: { $regex: `@${D.replace(/\./g, '\\.')}$` } }),
   ]);
   log.length = 0;
 }
-before(async () => { await connectTestDb(); await cleanup(); });
-beforeEach(cleanup);
-after(async () => { await cleanup(); await disconnectTestDb(); });
+let server;
+let base;
+const ADMIN = `admin@${D}`;
+const SID = `sid@${D}`;
+const adminToken = () => jwt.sign({ role: 'crm_user', email: ADMIN, name: 'Admin', bdaRole: 'bda', permissions: [] }, getCrmJwtSecret(), { expiresIn: '1h' });
+const userToken = () => jwt.sign({ role: 'crm_user', email: SID, name: 'Sid', bdaRole: 'bda', permissions: [] }, getCrmJwtSecret(), { expiresIn: '1h' });
+async function call(method, path, { token, body } = {}) {
+  const res = await fetch(`${base}${path}`, { method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
+  return { status: res.status, body: await res.json() };
+}
+before(async () => {
+  await connectTestDb();
+  await CrmUserModel.init();
+  const app = express();
+  app.use(express.json());
+  registerChristmasRoutes(app, { getStatus: () => getStatus(deps, at('2026-12-24', 12)) });
+  server = await new Promise((resolve) => { const sv = app.listen(0, '127.0.0.1', () => resolve(sv)); });
+  base = `http://127.0.0.1:${server.address().port}`;
+  await cleanup();
+});
+beforeEach(async () => { await cleanup(); await CrmUserModel.create([{ email: ADMIN, name: 'Admin', role: 'admin' }, { email: SID, name: 'Sid', role: 'bda' }]); });
+after(async () => { await cleanup(); await new Promise((resolve) => server.close(resolve)); await disconnectTestDb(); });
 
 describe('copy', () => {
   it('every template renders with a name, tagged links, no raw placeholders and an unsubscribe-free body', () => {
@@ -246,5 +274,124 @@ describe('daily tick', () => {
     await setup();
     await AppSettingModel.updateOne({ key: 'christmas_email' }, { $set: { 'value.enabled': false } });
     assert.equal((await tickChristmasEmail({ now: at('2026-12-24', 9, 0), deps, send: okSend })).ran, false);
+  });
+});
+
+describe('settings and who the daily send covers', () => {
+  it('validates every field', () => {
+    assert.equal(validateSettings({ dailyLimit: 0 }).code, 'invalid_daily_limit');
+    assert.equal(validateSettings({ dailyLimit: 1.5 }).code, 'invalid_daily_limit');
+    assert.equal(validateSettings({ sendTime: '25:00' }).code, 'invalid_send_time');
+    assert.equal(validateSettings({ startDay: '2026-02-30' }).code, 'invalid_start_day');
+    assert.equal(validateSettings({ segments: [] }).code, 'invalid_segments');
+    assert.equal(validateSettings({ segments: ['vip'] }).code, 'invalid_segments');
+    assert.equal(validateSettings({ monthFrom: '2026-13' }).code, 'invalid_month_from');
+    assert.equal(validateSettings({ enabled: 'yes' }).code, 'invalid_enabled');
+    assert.equal(validateSettings({}).code, 'nothing_to_save');
+    assert.deepEqual(validateSettings({ segments: ['other', 'hot'], endDay: '' }).value, { segments: ['hot', 'other'], endDay: null });
+  });
+
+  it('refuses a range that runs backwards', async () => {
+    assert.equal((await saveSettings({ monthFrom: '2026-09', monthTo: '2026-06' }, ADMIN)).code, 'invalid_months');
+    assert.equal((await saveSettings({ endDay: '2026-12-01' }, ADMIN)).code, 'invalid_end_day');
+  });
+
+  const seed = async () => {
+    await CampaignBookingModel.create([
+      lead({ bookingStatus: 'no-show', bookingCreatedAt: new Date(Date.UTC(2026, 5, 10)) }), // June
+      lead({ bookingStatus: 'no-show', bookingCreatedAt: new Date(Date.UTC(2026, 7, 10)) }), // August
+      lead({ bookingStatus: 'canceled', bookingCreatedAt: new Date(Date.UTC(2026, 8, 10)) }), // September
+      lead({ ...rated('hot'), bookingCreatedAt: new Date(Date.UTC(2026, 8, 11)) }),
+    ]);
+  };
+  const keys = () => log.map((m) => m.customArgs.template).sort();
+
+  it('sends only the chosen groups', async () => {
+    await seed();
+    await saveSettings({ segments: ['noshow'] }, ADMIN);
+    await tickChristmasEmail({ now: at('2026-12-24', 9), deps, send: okSend });
+    assert.deepEqual(keys().filter((k) => k !== 'eve'), ['noshow', 'noshow']);
+  });
+
+  it('sends only bookings from the chosen months', async () => {
+    await seed();
+    await saveSettings({ segments: ['noshow', 'other'], monthFrom: '2026-08', monthTo: '2026-09', reminders: false }, ADMIN);
+    await tickChristmasEmail({ now: at('2026-12-24', 9), deps, send: okSend });
+    assert.deepEqual(keys(), ['cold', 'noshow'], 'August no-show and September canceled, not June');
+  });
+
+  it('can include rated groups, which are not limited by the daily number', async () => {
+    await seed();
+    await saveSettings({ segments: ['hot', 'noshow', 'other'], dailyLimit: 1, reminders: false }, ADMIN);
+    await tickChristmasEmail({ now: at('2026-12-24', 9), deps, send: okSend });
+    assert.deepEqual(keys(), ['hot', 'noshow'], 'hot goes regardless, the limit of 1 covers the rest');
+  });
+
+  it('respects the start day, the last day, the send time and the reminders switch', async () => {
+    await seed();
+    await saveSettings({ startDay: '2026-12-26', endDay: '2026-12-27', sendTime: '10:30', reminders: false }, ADMIN);
+    assert.equal((await tickChristmasEmail({ now: at('2026-12-25', 12), deps, send: okSend })).ran, false, 'before the start day');
+    assert.equal((await tickChristmasEmail({ now: at('2026-12-26', 10, 29), deps, send: okSend })).ran, false, 'before the time');
+    assert.equal((await tickChristmasEmail({ now: at('2026-12-28', 12), deps, send: okSend })).ran, false, 'after the last day');
+    assert.equal(log.length, 0);
+    assert.equal((await tickChristmasEmail({ now: at('2026-12-26', 10, 30), deps, send: okSend })).ran, true);
+  });
+});
+
+describe('status', () => {
+  it('counts the queue, what went out, and the visits, bookings and payments it produced', async () => {
+    await CampaignBookingModel.create([
+      lead({ ...rated('hot'), bookingCreatedAt: new Date(Date.UTC(2026, 8, 5)) }),
+      lead({ bookingStatus: 'no-show', bookingCreatedAt: new Date(Date.UTC(2026, 7, 5)) }),
+      lead({ bookingStatus: 'canceled', bookingCreatedAt: new Date(Date.UTC(2026, 7, 6)) }),
+    ]);
+    const hot = await CampaignBookingModel.findOne({ bookingId: { $regex: `^${PFX}-` }, 'leadTemperature.value': 'hot' }).lean();
+    await scheduleRatedBatch({ sendAt: at('2026-12-01', 12), deps: { ...deps, batchId: 'b' }, send: okSend });
+    const visit = (over) => PageVisitModel.create({ visitorId: `${PFX}-v${Math.random()}`, sessionId: `${PFX}-s`, pageUrl: '/pricing', timestamp: at('2026-12-23', 13), utmSource: 'email', utmCampaign: 'christmas2026', utmContent: 'hot', ...over });
+    await visit({});
+    await visit({ utmContent: 'warm' });
+    await CampaignBookingModel.create([lead({ clientEmail: hot.clientEmail, bookingCreatedAt: at('2026-12-23', 14), utmCampaign: 'christmas2026' })]);
+    await CampaignBookingModel.updateOne({ bookingId: hot.bookingId }, { $set: { bookingStatus: 'paid' } });
+
+    const st = await getStatus(deps, at('2026-12-24', 12));
+    assert.equal(st.audience.segments.hot.audience, 0, 'the paid lead is out of the audience');
+    assert.equal(st.sent.scheduled, 0, 'the scheduled time has passed, so it counts as sent');
+    assert.equal(st.sent.total, 1);
+    assert.equal(st.queue.noshow, 1);
+    assert.equal(st.queue.other, 1);
+    assert.equal(st.queue.total, 2);
+    assert.equal(st.results.visits, 2);
+    assert.equal(st.results.booked, 1);
+    assert.equal(st.results.paid, 1);
+    assert.equal(st.results.tagged, 1);
+    assert.equal(st.results.bySegment.hot.sent, 1);
+    assert.equal(st.templates.find((t) => t.key === 'hot').visits, 1);
+    assert.equal(st.months.find((m) => m.key === '2026-08').waiting, 2);
+    assert.deepEqual(st.nextSend, { day: '2026-12-24', time: '09:00' });
+  });
+});
+
+describe('admin routes', () => {
+  it('only an admin can read or change it', async () => {
+    assert.equal((await call('GET', '/api/crm/admin/christmas')).status, 401);
+    assert.equal((await call('GET', '/api/crm/admin/christmas', { token: userToken() })).status, 403);
+    assert.equal((await call('PUT', '/api/crm/admin/christmas', { token: userToken(), body: { dailyLimit: 5 } })).status, 403);
+  });
+
+  it('an admin reads the settings and changes them', async () => {
+    const got = await call('GET', '/api/crm/admin/christmas', { token: adminToken() });
+    assert.equal(got.status, 200);
+    assert.equal(got.body.settings.dailyLimit, 500);
+    const put = await call('PUT', '/api/crm/admin/christmas', { token: adminToken(), body: { dailyLimit: 250, segments: ['warm', 'cold'], monthFrom: '2026-08' } });
+    assert.equal(put.status, 200);
+    assert.deepEqual(put.body.settings, { ...got.body.settings, dailyLimit: 250, segments: ['warm', 'cold'], monthFrom: '2026-08' });
+    assert.equal((await getSettings()).dailyLimit, 250);
+  });
+
+  it('bad input is a 422 with the shared error shape', async () => {
+    const r = await call('PUT', '/api/crm/admin/christmas', { token: adminToken(), body: { dailyLimit: 99999 } });
+    assert.equal(r.status, 422);
+    assert.equal(r.body.success, false);
+    assert.equal(r.body.error.code, 'invalid_daily_limit');
   });
 });
