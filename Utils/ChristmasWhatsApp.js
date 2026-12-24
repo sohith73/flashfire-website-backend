@@ -1,5 +1,5 @@
 import wati from './WatiService.js';
-import { buildAudience } from './AnniversaryBlast.js';
+import { buildAudience, istDay } from './AnniversaryBlast.js';
 import { ChristmasWhatsAppSendModel } from '../Schema_Models/ChristmasWhatsAppSend.js';
 
 // Christmas WhatsApp to completed (rated) hot, warm and cold leads who have not paid. Both templates are UTILITY, so
@@ -7,6 +7,9 @@ import { ChristmasWhatsAppSendModel } from '../Schema_Models/ChristmasWhatsAppSe
 // the plan details.
 export const WA_TEMPLATES = Object.freeze({ hot: 'flashfire_plan_followup_u', warm: 'flashfire_plan_followup_u', cold: 'flashfire_plan_info_u' });
 export const WA_CAMPAIGN_ID = 'christmas_whatsapp';
+/** The 24 Dec reminder to hot and warm: "available to review until December 25". Also UTILITY, no discount in it. */
+export const WA_REMINDER_TEMPLATE = 'flashfire_plan_deadline_u';
+export const WA_REMINDER_CAMPAIGN_ID = 'christmas_whatsapp_reminder';
 const MAX_ATTEMPTS = 3;
 const MAX_CONSECUTIVE_FAILS = 12;
 const GAP_MS = 600;
@@ -19,8 +22,8 @@ export const waFirstName = (n) => {
 };
 
 /** The pricing page, tagged so the site stores the visit and the booking against this template. */
-export const waLink = (temp) =>
-  `https://www.flashfirejobs.com/pricing?utm_source=whatsapp&utm_medium=utility&utm_campaign=christmas2026&utm_content=wa_${temp}`;
+export const waLink = (tag) =>
+  `https://www.flashfirejobs.com/pricing?utm_source=whatsapp&utm_medium=utility&utm_campaign=christmas2026&utm_content=wa_${tag}`;
 
 async function doneSet(deps) {
   const Sends = deps.WaSends ?? ChristmasWhatsAppSendModel;
@@ -38,42 +41,74 @@ export async function getWhatsAppStatus(deps = {}) {
 }
 
 /**
- * Send to everyone in the audience not yet sent to. The audience is read now, so anyone who has paid since is left
- * out. A run of failures means WATI or a template is down, not that those phones are bad, so the run stops and the
- * trailing failures are not charged to the phones. Returns { sent, failed, stopped, attempted }.
+ * Send one message to each person in `list` and write each result with `record`. A run of failures means WATI or a
+ * template is down, not that those phones are bad, so the run stops and the trailing failures are not charged to the
+ * phones. Returns { sent, failed, stopped, attempted }.
  */
-export async function sendChristmasWhatsApp({ deps = {}, send, gapMs = GAP_MS, now = new Date() } = {}) {
-  const Sends = deps.WaSends ?? ChristmasWhatsAppSendModel;
+async function runSend(list, { message, record, send, gapMs }) {
   const sender = send ?? ((args) => wati.sendTemplateMessage(args));
-  const { audience } = await buildAudience(deps);
-  const done = await doneSet(deps);
   let sent = 0;
   let streak = 0;
   let stopped = false;
   const fails = [];
-  for (const c of audience) {
-    if (done.has(c.phone)) continue;
-    const templateName = WA_TEMPLATES[c.temp];
+  for (const c of list) {
+    const msg = message(c);
     let res;
     try {
-      res = await sender({ mobileNumber: c.phone, templateName, parameters: [waFirstName(c.name), waLink(c.temp)], campaignId: WA_CAMPAIGN_ID });
+      res = await sender({ mobileNumber: c.phone, ...msg });
     } catch (err) {
       res = { success: false, error: err?.message || 'send threw' };
     }
     if (res?.success) {
       sent += 1;
       streak = 0;
-      await Sends.updateOne({ phone: c.phone }, { $set: { status: 'sent', sentAt: now, templateName, temp: c.temp, bookingId: c.bookingId, error: null }, $inc: { attempts: 1 } }, { upsert: true });
+      await record(c, msg.templateName, 'sent', null);
     } else {
       streak += 1;
-      fails.push({ c, templateName, error: String(res?.error || 'unknown').slice(0, 300) });
+      fails.push({ c, templateName: msg.templateName, error: String(res?.error || 'unknown').slice(0, 300) });
       if (streak >= MAX_CONSECUTIVE_FAILS) { stopped = true; break; }
     }
     if (gapMs > 0) await sleep(gapMs);
   }
   const keep = stopped ? fails.slice(0, Math.max(0, fails.length - streak)) : fails;
-  for (const f of keep) {
-    await Sends.updateOne({ phone: f.c.phone }, { $set: { status: 'failed', templateName: f.templateName, temp: f.c.temp, bookingId: f.c.bookingId, error: f.error }, $inc: { attempts: 1 } }, { upsert: true });
-  }
+  for (const f of keep) await record(f.c, f.templateName, 'failed', f.error);
   return { sent, failed: keep.length, stopped, attempted: sent + keep.length };
+}
+
+/**
+ * Send to everyone in the audience not yet sent to. The audience is read now, so anyone who has paid since is left
+ * out.
+ */
+export async function sendChristmasWhatsApp({ deps = {}, send, gapMs = GAP_MS, now = new Date() } = {}) {
+  const Sends = deps.WaSends ?? ChristmasWhatsAppSendModel;
+  const { audience } = await buildAudience(deps);
+  const done = await doneSet(deps);
+  return runSend(audience.filter((c) => !done.has(c.phone)), {
+    send,
+    gapMs,
+    message: (c) => ({ templateName: WA_TEMPLATES[c.temp], parameters: [waFirstName(c.name), waLink(c.temp)], campaignId: WA_CAMPAIGN_ID }),
+    record: (c, templateName, status, error) =>
+      Sends.updateOne({ phone: c.phone }, { $set: { status, ...(status === 'sent' ? { sentAt: now } : {}), templateName, temp: c.temp, bookingId: c.bookingId, error }, $inc: { attempts: 1 } }, { upsert: true }),
+  });
+}
+
+/**
+ * The deadline reminder: hot and warm leads who got the first message on an earlier day and still have not paid.
+ * Someone whose first message only went out today is left out, so nobody gets two at once.
+ */
+export async function sendWhatsAppReminder({ deps = {}, send, gapMs = GAP_MS, now = new Date() } = {}) {
+  const Sends = deps.WaSends ?? ChristmasWhatsAppSendModel;
+  const { audience } = await buildAudience(deps);
+  const today = istDay(now);
+  const rows = await Sends.find({ status: 'sent' }).select('phone sentAt reminder').lean();
+  const due = new Set(rows
+    .filter((r) => r.sentAt && istDay(r.sentAt) < today && r.reminder?.status !== 'sent' && (r.reminder?.attempts ?? 0) < MAX_ATTEMPTS)
+    .map((r) => r.phone));
+  return runSend(audience.filter((c) => (c.temp === 'hot' || c.temp === 'warm') && due.has(c.phone)), {
+    send,
+    gapMs,
+    message: (c) => ({ templateName: WA_REMINDER_TEMPLATE, parameters: [waFirstName(c.name), waLink(`deadline_${c.temp}`)], campaignId: WA_REMINDER_CAMPAIGN_ID }),
+    record: (c, templateName, status, error) =>
+      Sends.updateOne({ phone: c.phone }, { $set: { 'reminder.status': status, 'reminder.templateName': templateName, 'reminder.error': error, ...(status === 'sent' ? { 'reminder.sentAt': now } : {}) }, $inc: { 'reminder.attempts': 1 } }),
+  });
 }

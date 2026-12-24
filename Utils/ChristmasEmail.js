@@ -6,7 +6,7 @@ import { CampaignBookingModel } from '../Schema_Models/CampaignBooking.js';
 import { EmailUnsubscribeModel } from '../Schema_Models/EmailUnsubscribe.js';
 import { prepareLeadEmail } from './EmailFooter.js';
 import { PageVisitModel } from '../Schema_Models/PageVisit.js';
-import { sendChristmasWhatsApp, getWhatsAppStatus } from './ChristmasWhatsApp.js';
+import { sendChristmasWhatsApp, sendWhatsAppReminder, getWhatsAppStatus } from './ChristmasWhatsApp.js';
 import { postAdminChannel } from './attendanceDiscord.js';
 import { applyPlainOptions, unsubscribeAsm, DESIGNED_SENDER, DESIGNED_SENDER_NAME } from '../Controllers/DesignedEmailTemplateController.js';
 
@@ -455,6 +455,14 @@ export async function tickChristmasEmail({ now = new Date(), deps = {}, send, ga
       results.whatsapp = out;
       console.log(`[christmas] ${today} whatsapp sent ${out.sent}, failed ${out.failed}${out.stopped ? ', stopped early' : ''}`);
       postAdminChannel(`🎄 **Christmas WhatsApp**: sent ${out.sent}, failed ${out.failed}${out.stopped ? ' (stopped early, will retry)' : ''}.`)?.catch?.(() => {});
+    }
+    // Both switches apply: it is a WhatsApp message and a reminder. 24 Dec only, the message says "until December 25".
+    if (s.whatsapp && s.reminders && today === '2026-12-24' && (await claim('whatsappReminder', today, now))) {
+      const out = await sendWhatsAppReminder({ deps, send: deps.waSend, gapMs: deps.waGapMs, now });
+      if (!out.stopped) await finish('whatsappReminder', today, { at: now, ...out });
+      results.whatsappReminder = out;
+      console.log(`[christmas] ${today} whatsapp reminder sent ${out.sent}, failed ${out.failed}${out.stopped ? ', stopped early' : ''}`);
+      postAdminChannel(`🎄 **Christmas WhatsApp reminder**: sent ${out.sent}, failed ${out.failed}${out.stopped ? ' (stopped early, will retry)' : ''}.`)?.catch?.(() => {});
     }
     return { ran: Object.keys(results).length > 0, results };
   } catch (err) {

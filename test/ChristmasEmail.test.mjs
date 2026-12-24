@@ -406,7 +406,7 @@ describe('whatsapp', () => {
     assert.ok(wlog.every((a) => a.parameters[0].length && /utm_source=whatsapp&utm_medium=utility&utm_campaign=christmas2026&utm_content=wa_(hot|warm|cold)$/.test(a.parameters[1])));
     wlog.length = 0;
     await tickChristmasEmail({ now: at('2026-12-24', 21, 0), deps: waDeps(), send: okSend });
-    assert.equal(wlog.length, 0, 'everyone already has it');
+    assert.equal(wlog.filter((a) => a.templateName !== 'flashfire_plan_deadline_u').length, 0, 'everyone already has it');
   });
 
   it('is not sent before 9 PM or when switched off', async () => {
@@ -426,8 +426,56 @@ describe('whatsapp', () => {
     assert.equal(first.results.whatsapp.sent, 2);
     assert.equal(first.results.whatsapp.failed, 1);
     await tickChristmasEmail({ now: at('2026-12-24', 21, 0), deps: waDeps(), send: okSend });
-    assert.equal(wlog.length, 3, 'two the first night, the failed one the next');
+    assert.equal(wlog.filter((a) => a.templateName !== 'flashfire_plan_deadline_u').length, 3, 'two the first night, the failed one the next');
     assert.equal(await ChristmasWhatsAppSendModel.countDocuments({ phone: { $regex: `^${PHONE_PFX}` }, status: 'sent' }), 3);
+  });
+
+  const reminders = () => wlog.filter((a) => a.templateName === 'flashfire_plan_deadline_u');
+
+  it('reminds hot and warm once on 24 Dec, not cold and not someone who paid since', async () => {
+    await setup();
+    await CampaignBookingModel.create(lead({ ...rated('hot') }));
+    await tickChristmasEmail({ now: at('2026-12-23', 21, 0), deps: waDeps(), send: okSend });
+    assert.equal(reminders().length, 0, 'not on the first night');
+    const warm = await CampaignBookingModel.findOne({ bookingId: { $regex: `^${PFX}-` }, 'leadTemperature.value': 'warm' }).lean();
+    await CampaignBookingModel.updateOne({ bookingId: warm.bookingId }, { $set: { bookingStatus: 'paid' } });
+    wlog.length = 0;
+    assert.equal((await tickChristmasEmail({ now: at('2026-12-24', 20, 59), deps: waDeps(), send: okSend })).ran, false);
+    const out = await tickChristmasEmail({ now: at('2026-12-24', 21, 0), deps: waDeps(), send: okSend });
+    assert.equal(out.results.whatsappReminder.sent, 2, 'the two unpaid hot leads');
+    assert.equal(wlog.length, 2);
+    assert.ok(reminders().every((a) => /utm_content=wa_deadline_hot$/.test(a.parameters[1])));
+    // even if the day's claim is lost, the per-phone log stops a second one; and none on the 25th
+    await AppSettingModel.deleteOne({ key: 'christmas_email_run' });
+    await tickChristmasEmail({ now: at('2026-12-24', 21, 30), deps: waDeps(), send: okSend });
+    await tickChristmasEmail({ now: at('2026-12-25', 21, 0), deps: waDeps(), send: okSend });
+    assert.equal(wlog.length, 2);
+    const first = await ChristmasWhatsAppSendModel.countDocuments({ phone: { $regex: `^${PHONE_PFX}` }, status: 'sent', templateName: 'flashfire_plan_followup_u' });
+    assert.equal(first, 3, 'the first send is still on record');
+  });
+
+  it('does not remind someone whose first message went out the same night, or when either switch is off', async () => {
+    await setup();
+    await tickChristmasEmail({ now: at('2026-12-24', 21, 0), deps: waDeps(), send: okSend });
+    assert.equal(wlog.length, 3);
+    assert.equal(reminders().length, 0);
+    for (const off of [{ whatsapp: false, reminders: true }, { whatsapp: true, reminders: false }]) {
+      await ChristmasWhatsAppSendModel.updateMany({ phone: { $regex: `^${PHONE_PFX}` } }, { $set: { sentAt: at('2026-12-23', 21) } });
+      await AppSettingModel.deleteOne({ key: 'christmas_email_run' });
+      await saveSettings(off, ADMIN);
+      await tickChristmasEmail({ now: at('2026-12-24', 21, 0), deps: waDeps(), send: okSend });
+      assert.equal(reminders().length, 0);
+    }
+  });
+
+  it('a failed reminder is recorded without touching the first send', async () => {
+    await setup();
+    await tickChristmasEmail({ now: at('2026-12-23', 21, 0), deps: waDeps(), send: okSend });
+    const out = await tickChristmasEmail({ now: at('2026-12-24', 21, 0), deps: waDeps({ waSend: async () => ({ success: false, error: 'boom' }) }), send: okSend });
+    assert.equal(out.results.whatsappReminder.failed, 2);
+    const rows = await ChristmasWhatsAppSendModel.find({ phone: { $regex: `^${PHONE_PFX}` }, 'reminder.status': 'failed' }).lean();
+    assert.equal(rows.length, 2);
+    assert.ok(rows.every((r) => r.status === 'sent' && r.attempts === 1 && r.reminder.attempts === 1 && r.reminder.error === 'boom'));
   });
 
   it('shows up in the status', async () => {
