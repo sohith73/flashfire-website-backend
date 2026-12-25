@@ -275,11 +275,26 @@ export async function getPaidPlanPayments() {
 
 const JUNK_REFERRALS = new Set([
   "", "no", "none", "na", "n/a", "nobody", "myself", "self",
-  "i saw in the social media", "social media", "instagram",
-  "facebook", "youtube", "google", "online",
+  "i saw in the social media", "social media", "instagram", "insta",
+  "facebook", "youtube", "google", "online", "internet", "web",
+  "linkedin", "twitter", "reddit", "quora", "whatsapp",
 ]);
+// Keywords that indicate a freetext "how did you hear" answer, not a person's name
+const JUNK_REFERRAL_KEYWORDS = [
+  "searched", "search", "researched", "research", "found", "saw", "seen",
+  "internet", "online", "google", "instagram", "insta", "social media",
+  "facebook", "youtube", "linkedin", "checked", "read", "heard",
+  "advertisement", "ad ", "ads", "website", "web ", "browsing",
+];
 function isRealReferral(v) {
-  return v && !JUNK_REFERRALS.has(String(v).trim().toLowerCase());
+  if (!v) return false;
+  const s = String(v).trim().toLowerCase();
+  if (!s || JUNK_REFERRALS.has(s)) return false;
+  // Reject freetext sentences containing junk keywords
+  if (JUNK_REFERRAL_KEYWORDS.some((kw) => s.includes(kw))) return false;
+  // Must be reasonably short (a name, not a sentence) — over 40 chars is almost certainly freetext
+  if (s.length > 40) return false;
+  return true;
 }
 
 /**
@@ -308,16 +323,23 @@ export const getStripeSourceBreakdown = async (req, res) => {
 
     const emails = [...new Set(monthPayments.map((p) => p.email).filter(Boolean))];
 
-    // CRM bookings for UTM/campaign data
+    // CRM bookings for UTM/campaign data — match by clientEmail OR stripeEmail
+    // (stripeEmail is set when the client paid with a different email than they booked with)
     const crmBookings = await CampaignBookingModel.find(
-      { clientEmail: { $in: emails } },
-      { clientEmail: 1, utmSource: 1, utmMedium: 1, metaCampaignName: 1, leadSource: 1, bookingStatus: 1 }
+      { $or: [{ clientEmail: { $in: emails } }, { stripeEmail: { $in: emails } }] },
+      { clientEmail: 1, stripeEmail: 1, utmSource: 1, utmMedium: 1, metaCampaignName: 1, leadSource: 1, bookingStatus: 1 }
     ).lean();
     const crmMap = new Map();
     for (const b of crmBookings) {
-      const e = (b.clientEmail || "").toLowerCase();
-      const existing = crmMap.get(e);
-      if (!existing || b.bookingStatus === "paid") crmMap.set(e, b);
+      // Index by both clientEmail and stripeEmail so the Stripe-email lookup hits
+      const keys = [];
+      if (b.clientEmail) keys.push(b.clientEmail.toLowerCase());
+      if (b.stripeEmail && b.stripeEmail.toLowerCase() !== (b.clientEmail || "").toLowerCase())
+        keys.push(b.stripeEmail.toLowerCase());
+      for (const e of keys) {
+        const existing = crmMap.get(e);
+        if (!existing || b.bookingStatus === "paid") crmMap.set(e, b);
+      }
     }
 
     // dashboardtrackings: bridge CRM email → dashboard email
