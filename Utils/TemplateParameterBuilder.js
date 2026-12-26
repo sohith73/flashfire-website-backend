@@ -327,6 +327,11 @@ const builders = {
   meta_31_revised_new123_eu: metaSchedulingParams,
   meta_41_revised_123: metaSchedulingParams,
 
+  // Same copy as meta_31_revised_eu_v2, with the UAE and the longer Europe list in the
+  // markets line. Used for both the immediate and the 2-day step: Meta classified the
+  // immediate step's own version (meta_1_revised_regions_u) as MARKETING.
+  meta_31_revised_regions_u: metaSchedulingParams,
+
   cancelled1: async ({ booking }) => {
     if (!booking.scheduledEventStartTime) {
       throw new Error('Meeting date/time not available for cancelled1 template');

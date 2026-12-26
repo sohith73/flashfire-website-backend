@@ -244,6 +244,15 @@ describe('product demo link templates', () => {
     }
   });
 
+  it('sends name and booking link on the regions template, with an explicit handler', async (t) => {
+    const warn = t.mock.method(console, 'warn', () => {});
+    const p = await buildTemplateParameters('meta_31_revised_regions_u', { booking: b(), step: {} });
+    assert.equal(p.length, 2);
+    assert.equal(p[0], 'Test Client');
+    assert.match(p[1], /^https:\/\/calendly\.com\//);
+    assert.equal(warn.mock.callCount(), 0, 'matched the meta_* fallback instead of a handler');
+  });
+
   it('lets a workflow step override the demo link', async () => {
     const p = await buildTemplateParameters('meta_1_demo', {
       booking: b(),

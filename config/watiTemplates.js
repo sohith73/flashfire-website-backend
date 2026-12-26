@@ -70,9 +70,9 @@ export const WatiTemplates = {
  * meta_2_revised_123.
  */
 export const WatiWorkflowTemplates = {
-  notScheduledImmediate: process.env.WATI_TPL_META_1 || 'meta__revised_134_eu',
+  notScheduledImmediate: process.env.WATI_TPL_META_1 || 'meta_31_revised_regions_u',
   notScheduled8h: process.env.WATI_TPL_META_2 || 'meta_2_revised_123',
-  notScheduled2d: process.env.WATI_TPL_META_31 || 'meta_31_revised_eu_v2',
+  notScheduled2d: process.env.WATI_TPL_META_31 || 'meta_31_revised_regions_u',
   notScheduled7d: process.env.WATI_TPL_META_41 || 'meta_41_revised_123',
 };
 
